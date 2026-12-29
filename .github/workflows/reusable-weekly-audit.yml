@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   security-events: write
 
 jobs:
@@ -27,6 +28,7 @@ jobs:
           fetch-depth: 1
 
       - name: Trivy filesystem CVE scan (SARIF)
+        if: github.event.repository.visibility == 'public'
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
@@ -38,9 +40,8 @@ jobs:
           exit-code: '0'
 
       - name: Upload Trivy SARIF to GitHub Security
-        # shortcut: continue-on-error allows private repos without GitHub Code Scanning (GHAS) to still complete the audit.
-        continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
+        if: github.event.repository.visibility == 'public'
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-results.sarif
 
