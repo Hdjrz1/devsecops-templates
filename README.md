@@ -27,3 +27,33 @@ jobs:
   audit:
     uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-weekly-audit.yml@v1
 ```
+
+### Jira Cloud REST v3 Sync (`reusable-jira-sync.yml`)
+
+Runs `scripts/jira_sync.php` (native PHP 8+ cURL, zero dependencies, fail-open `continue-on-error: true`) to sync PR/deploy status, post `Asia/Manila` ADF comments, and upsert idempotent `cicd:<repo>:<env>` Remote Links at `$0` Jira Automation quota without regressing `In Review` / `UAT Test` tickets on `deploy_dev`.
+
+```yaml
+jobs:
+  jira-sync:
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-jira-sync.yml@v1
+    with:
+      event_context: deploy_dev
+      message_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      pr_title: ${{ github.event.head_commit.message }}
+      head_ref: ${{ github.ref_name }}
+    secrets:
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+```
+
+Run offline self-test locally:
+
+```bash
+php scripts/jira_sync.php --self-test
+```
+
+## Central Repository Templates
+
+- `templates/githooks/commit-msg` — auto-uppercases `scrum-###` and enforces `SCRUM-### [P1..P4|HOTFIX]: ...` (or `[SKIP-JIRA]`).
+- `templates/PULL_REQUEST_TEMPLATE.md` — standard PR checklist with End-Gate proof and `Asia/Manila` (`+08:00`) timestamp fields.
