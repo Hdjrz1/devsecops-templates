@@ -99,7 +99,9 @@ jobs:
 
 ## Central Repository Templates
 
+- `scripts/sync_repo_standards.php` — idempotently syncs `.githooks/commit-msg`, `.github/PULL_REQUEST_TEMPLATE.md`, `CONSTRAINTS.md`, `scripts/jira_dev_gate.php`, and `.agents/rules/` into any ACTS portal repo (`php scripts/sync_repo_standards.php <repo_path>`).
 - `templates/caller-pipeline.yml` — thin `.github/workflows/pipeline.yml` caller wiring CI security, VPS deploy, and Jira sync on `@v1`.
 - `templates/rollback.sh` — Hostinger KVM 8 code + optional DB rollback script using `chmod 600` `--defaults-extra-file`.
+- `templates/CONSTRAINTS.md` & `templates/scripts/jira_dev_gate.php` — synced institutional guardrails and Gate-2 `tst` release PR verifier.
 - `templates/githooks/commit-msg` — auto-uppercases `scrum-###` and enforces `SCRUM-### [P1..P4|HOTFIX]: ...` (or `[SKIP-JIRA]`).
 - `templates/PULL_REQUEST_TEMPLATE.md` — standard PR checklist with End-Gate proof and `Asia/Manila` (`+08:00`) timestamp fields.
