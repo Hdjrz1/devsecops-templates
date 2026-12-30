@@ -90,12 +90,14 @@ if [ -n "$DB_ARCHIVE" ]; then
   MYCNF="$(mktemp)"
   trap 'rm -f "$MYCNF"' EXIT
   chmod 600 "$MYCNF"
+  DB_PASS_ESC="${DB_PASS//\\/\\\\}"
+  DB_PASS_ESC="${DB_PASS_ESC//\"/\\\"}"
   {
     printf '[client]\n'
-    printf 'host=%s\n' "$DB_HOST"
+    printf 'host="%s"\n' "$DB_HOST"
     printf 'port=%s\n' "$DB_PORT"
-    printf 'user=%s\n' "$DB_USER"
-    printf 'password=%s\n' "$DB_PASS"
+    printf 'user="%s"\n' "$DB_USER"
+    printf 'password="%s"\n' "$DB_PASS_ESC"
   } > "$MYCNF"
 
   echo "[$(TZ=Asia/Manila date '+%Y-%m-%d %H:%M:%S +08:00')] Restoring database '$DB_NAME' from $DB_ARCHIVE..."

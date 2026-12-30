@@ -227,12 +227,15 @@ jobs:
             mycnf="$(mktemp)"
             trap 'rm -f "$mycnf"' EXIT
             chmod 600 "$mycnf"
+            # Quote password so special characters (#, ;, spaces) are not parsed as MySQL option comments
+            db_pass_esc="${db_pass//\\/\\\\}"
+            db_pass_esc="${db_pass_esc//\"/\\\"}"
             {
               printf '[client]\n'
-              printf 'host=%s\n' "$db_host"
+              printf 'host="%s"\n' "$db_host"
               printf 'port=%s\n' "$db_port"
-              printf 'user=%s\n' "$db_user"
-              printf 'password=%s\n' "$db_pass"
+              printf 'user="%s"\n' "$db_user"
+              printf 'password="%s"\n' "$db_pass_esc"
             } > "$mycnf"
 
             db_archive="${backup_dir}/db_${backup_ts}.sql.gz"
