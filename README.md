@@ -74,7 +74,32 @@ Run offline self-test locally:
 php scripts/jira_sync.php --self-test
 ```
 
+### VPS Deploy (`reusable-deploy-vps.yml`)
+
+Deploys to Hostinger KVM 8 with strict `environment` enforcement, `chmod 600` `~/secrets/<app_name>/.env.<short_env>` verification, pre-migration/pre-sync `code_*.tar.gz` + optional `mysqldump` `db_*.sql.gz` backups (via `chmod 600` temp `--defaults-extra-file`), pre-rsync `migrate_cmd`, `rsync --delete`, non-secret `${DEPLOY_PATH}/release-meta.json`, OPcache reset, HTTP `200` health + security-header check (printing `rollback.sh` on failure), and OWASP ZAP Baseline DAST on `test` when `run_dast: true`.
+
+```yaml
+jobs:
+  deploy-dev:
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-deploy-vps.yml@v1
+    with:
+      environment: development
+      app_name: employee
+      deploy_path: ${{ vars.DEPLOY_PATH_DEV }}
+      health_url: https://dev.employee.actscolleges.edu.ph/api/health.php
+      migrate_cmd: 'php scripts/migrate.php'
+      enable_db_backup: true
+      run_dast: false
+    secrets:
+      REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+      REMOTE_PORT: ${{ secrets.REMOTE_PORT }}
+      REMOTE_USER: ${{ secrets.REMOTE_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+```
+
 ## Central Repository Templates
 
+- `templates/caller-pipeline.yml` — thin `.github/workflows/pipeline.yml` caller wiring CI security, VPS deploy, and Jira sync on `@v1`.
+- `templates/rollback.sh` — Hostinger KVM 8 code + optional DB rollback script using `chmod 600` `--defaults-extra-file`.
 - `templates/githooks/commit-msg` — auto-uppercases `scrum-###` and enforces `SCRUM-### [P1..P4|HOTFIX]: ...` (or `[SKIP-JIRA]`).
 - `templates/PULL_REQUEST_TEMPLATE.md` — standard PR checklist with End-Gate proof and `Asia/Manila` (`+08:00`) timestamp fields.

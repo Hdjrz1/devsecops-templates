@@ -1,0 +1,151 @@
+name: CI/CD Pipeline
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    branches:
+      - dev
+      - tst
+      - main
+  push:
+    branches:
+      - dev
+      - tst
+      - main
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  ci-security:
+    name: CI Security & Quality Gates
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-ci-security.yml@v1
+    with:
+      stack: php
+      php_version: '8.2'
+      run_tests: true
+      validate_skills: true
+      run_iac_scan: true
+      run_db_migration_test: false # Set true ONLY on Single-Owner DB repos (employee, library)
+
+  jira-sync-pr:
+    name: Jira Sync (PR)
+    if: ${{ github.event_name == 'pull_request' }}
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-jira-sync.yml@v1
+    with:
+      event_context: pr_opened
+      message_url: ${{ github.event.pull_request.html_url }}
+      pr_title: ${{ github.event.pull_request.title }}
+      head_ref: ${{ github.head_ref }}
+      is_draft: ${{ github.event.pull_request.draft }}
+      environment: pr
+    secrets:
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+
+  deploy-dev:
+    name: Deploy (DEV)
+    needs: ci-security
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-deploy-vps.yml@v1
+    with:
+      environment: development
+      app_name: REPLACE_APP_NAME
+      deploy_path: ${{ vars.DEPLOY_PATH_DEV }}
+      health_url: https://dev.REPLACE_DOMAIN/
+      migrate_cmd: '' # e.g. 'php scripts/migrate.php' on DB-owner portals
+      enable_db_backup: false # Set true ONLY on Single-Owner DB repos
+      run_dast: false
+    secrets:
+      REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+      REMOTE_PORT: ${{ secrets.REMOTE_PORT }}
+      REMOTE_USER: ${{ secrets.REMOTE_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+  jira-sync-dev:
+    name: Jira Sync (DEV)
+    needs: deploy-dev
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-jira-sync.yml@v1
+    with:
+      event_context: deploy_dev
+      message_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      pr_title: ${{ github.event.head_commit.message }}
+      head_ref: ${{ github.ref_name }}
+      environment: dev
+    secrets:
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+
+  deploy-tst:
+    name: Deploy (TST)
+    needs: ci-security
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/tst' }}
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-deploy-vps.yml@v1
+    with:
+      environment: test
+      app_name: REPLACE_APP_NAME
+      deploy_path: ${{ vars.DEPLOY_PATH_TST }}
+      health_url: https://tst.REPLACE_DOMAIN/
+      migrate_cmd: ''
+      enable_db_backup: false
+      run_dast: true
+    secrets:
+      REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+      REMOTE_PORT: ${{ secrets.REMOTE_PORT }}
+      REMOTE_USER: ${{ secrets.REMOTE_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+  jira-sync-tst:
+    name: Jira Sync (TST)
+    needs: deploy-tst
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/tst' }}
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-jira-sync.yml@v1
+    with:
+      event_context: deploy_tst
+      message_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      pr_title: ${{ github.event.head_commit.message }}
+      head_ref: ${{ github.ref_name }}
+      environment: tst
+    secrets:
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+
+  deploy-prod:
+    name: Deploy (PROD)
+    needs: ci-security
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-deploy-vps.yml@v1
+    with:
+      environment: production
+      app_name: REPLACE_APP_NAME
+      deploy_path: ${{ vars.DEPLOY_PATH_PROD }}
+      health_url: https://REPLACE_DOMAIN/
+      migrate_cmd: ''
+      enable_db_backup: false
+      run_dast: false
+    secrets:
+      REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+      REMOTE_PORT: ${{ secrets.REMOTE_PORT }}
+      REMOTE_USER: ${{ secrets.REMOTE_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+
+  jira-sync-prod:
+    name: Jira Sync (PROD)
+    needs: deploy-prod
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-jira-sync.yml@v1
+    with:
+      event_context: deploy_prod
+      message_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      pr_title: ${{ github.event.head_commit.message }}
+      head_ref: ${{ github.ref_name }}
+      environment: prod
+    secrets:
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
