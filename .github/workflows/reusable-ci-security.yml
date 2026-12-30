@@ -58,7 +58,7 @@ jobs:
 
   ci-security:
     name: DevSecOps Security, Lint & Test Gates
-    if: ${{ github.event_name == 'workflow_call' }}
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout caller repository
@@ -259,7 +259,7 @@ jobs:
 
   db-migration-dry-run:
     name: SQL Safety Lint & MySQL 8.0 Migration Idempotency
-    if: ${{ github.event_name == 'workflow_call' && inputs.run_db_migration_test }}
+    if: ${{ github.event_name != 'workflow_dispatch' && inputs.run_db_migration_test }}
     runs-on: ubuntu-latest
     services:
       mysql:
