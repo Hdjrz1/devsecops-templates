@@ -6,6 +6,27 @@ Centralized, **public, zero-secret** reusable GitHub Actions workflows for ACTS 
 
 ## Reusable Workflows (`@v1`)
 
+### CI Security & Quality Gates (`reusable-ci-security.yml`)
+
+Runs least-privilege (`contents: read`, `security-events: write`) DevSecOps gates on every PR: tracked-`.env` blocker, pinned OSS Gitleaks `v8.21.2`, Semgrep SAST (`p/owasp-top-ten`), stack SCA (`composer audit` / `npm audit` / `pip-audit` / `flutter analyze`), Trivy fs (`CRITICAL,HIGH`), Checkov IaC/GitHub Actions scan, PHP/JS-ESM/Python syntax linting, `.agents/skills/*/SKILL.md` frontmatter validation, DB-free `.github/ci-test-manifest.txt` unit tests (`DB_PORT=65530`), Gate-2 `tst` PR verification (`scripts/jira_dev_gate.php`), and optional SQL Safety Lint + ephemeral MySQL 8.0 double-migrate idempotency checks (Single-Owner DB repos only).
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  ci-security:
+    uses: Hdjrz1/devsecops-templates/.github/workflows/reusable-ci-security.yml@v1
+    with:
+      stack: php
+      php_version: '8.2'
+      run_tests: true
+      validate_skills: true
+      run_iac_scan: true
+      run_db_migration_test: false # true ONLY on Single-Owner DB repos (employee, library)
+```
+
 ### Weekly Security & Dependency Audit
 
 Runs Trivy filesystem CVE scanning (`CRITICAL,HIGH`) and conditional stack dependency audits (`composer audit`, `npm audit`, `pip-audit`) with least-privilege permissions (`contents: read`, `security-events: write`).
