@@ -1,0 +1,402 @@
+name: Reusable VPS Deploy (Hostinger KVM 8)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Target GitHub Environment (development, test, production)
+        required: true
+        type: string
+      app_name:
+        description: Portal app slug matching ~/secrets/<app_name>/.env.<short_env>
+        required: true
+        type: string
+      deploy_path:
+        description: Absolute remote deployment path on Hostinger KVM 8
+        required: true
+        type: string
+      health_url:
+        description: Public HTTPS health-check URL expected to return HTTP 200
+        required: true
+        type: string
+      migrate_cmd:
+        description: Optional remote migration command executed strictly before rsync (e.g. 'php scripts/migrate.php')
+        required: false
+        type: string
+        default: ''
+      enable_db_backup:
+        description: Take timestamped mysqldump db_*.sql.gz backup before migration/sync (Single-Owner DB repos)
+        required: false
+        type: boolean
+        default: false
+      run_dast:
+        description: Run OWASP ZAP Baseline DAST scan when environment == 'test'
+        required: false
+        type: boolean
+        default: false
+      exclude_paths:
+        description: Optional space- or newline-separated extra rsync --exclude patterns
+        required: false
+        type: string
+        default: ''
+    secrets:
+      REMOTE_HOST:
+        required: true
+      REMOTE_PORT:
+        required: false
+      REMOTE_USER:
+        required: true
+      SSH_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    name: Self-Test Reusable Deploy Templates
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout devsecops-templates
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Validate rollback.sh syntax and workflow YAML
+        run: |
+          bash -n templates/rollback.sh
+          python3 -c "import yaml, pathlib; [yaml.safe_load(pathlib.Path(p).read_text(encoding='utf-8')) for p in ['.github/workflows/reusable-deploy-vps.yml', 'templates/caller-pipeline.yml']]; print('YAML OK')"
+
+  deploy:
+    name: Deploy ${{ inputs.app_name }} (${{ inputs.environment }})
+    if: ${{ github.event_name == 'workflow_call' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-${{ inputs.app_name }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Validate inputs and resolve short_env
+        id: meta
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          APP_NAME: ${{ inputs.app_name }}
+          DEPLOY_PATH: ${{ inputs.deploy_path }}
+          HEALTH_URL: ${{ inputs.health_url }}
+        run: |
+          set -euo pipefail
+          case "$TARGET_ENV" in
+            development) short_env="dev" ;;
+            test) short_env="tst" ;;
+            production) short_env="prod" ;;
+            *)
+              echo "::error::Unsupported environment '$TARGET_ENV'. Expected development, test, or production."
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$APP_NAME" | grep -Eq '^[a-z0-9_-]+$'; then
+            echo "::error::Invalid app_name '$APP_NAME'."
+            exit 1
+          fi
+          if [ -z "$DEPLOY_PATH" ] || [ "$DEPLOY_PATH" = "/" ] || [ "${DEPLOY_PATH#/}" = "$DEPLOY_PATH" ]; then
+            echo "::error::Invalid deploy_path '$DEPLOY_PATH'. Must be a non-root absolute path."
+            exit 1
+          fi
+          if ! printf '%s' "$HEALTH_URL" | grep -Eq '^https?://'; then
+            echo "::error::Invalid health_url '$HEALTH_URL'."
+            exit 1
+          fi
+          backup_ts="$(TZ=Asia/Manila date +%Y%m%d_%H%M%S)"
+          echo "short_env=$short_env" >> "$GITHUB_OUTPUT"
+          echo "backup_ts=$backup_ts" >> "$GITHUB_OUTPUT"
+
+      - name: Configure SSH and verify clean remote shell
+        env:
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+          REMOTE_PORT: ${{ secrets.REMOTE_PORT || '22' }}
+          REMOTE_USER: ${{ secrets.REMOTE_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          output="$(ssh -p "$REMOTE_PORT" -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR "$REMOTE_USER@$REMOTE_HOST" /bin/true 2>&1)"
+          if [ -n "$output" ]; then
+            echo "::error::Remote shell produced non-interactive output (breaks rsync): $output"
+            exit 1
+          fi
+
+      - name: Verify external ~/secrets/<app>/.env.<short_env> (chmod 600)
+        env:
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+          REMOTE_PORT: ${{ secrets.REMOTE_PORT || '22' }}
+          REMOTE_USER: ${{ secrets.REMOTE_USER }}
+          APP_NAME: ${{ inputs.app_name }}
+          SHORT_ENV: ${{ steps.meta.outputs.short_env }}
+        run: |
+          set -euo pipefail
+          ssh -p "$REMOTE_PORT" -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR \
+            "$REMOTE_USER@$REMOTE_HOST" bash -s -- "$APP_NAME" "$SHORT_ENV" <<'EOF'
+          set -euo pipefail
+          app_name="$1"
+          short_env="$2"
+          env_file="$HOME/secrets/${app_name}/.env.${short_env}"
+          if [ ! -f "$env_file" ]; then
+            echo "::error::Missing external secret file: $env_file"
+            exit 1
+          fi
+          mode="$(stat -c '%a' "$env_file")"
+          if [ "$mode" != "600" ]; then
+            echo "::error::Insecure permissions on $env_file (found $mode, required 600)."
+            exit 1
+          fi
+          echo "PASS: Verified $env_file (chmod 600)."
+          EOF
+
+      - name: Take pre-migration & pre-sync code and DB backups
+        id: backup
+        env:
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+          REMOTE_PORT: ${{ secrets.REMOTE_PORT || '22' }}
+          REMOTE_USER: ${{ secrets.REMOTE_USER }}
+          APP_NAME: ${{ inputs.app_name }}
+          SHORT_ENV: ${{ steps.meta.outputs.short_env }}
+          DEPLOY_PATH: ${{ inputs.deploy_path }}
+          BACKUP_TS: ${{ steps.meta.outputs.backup_ts }}
+          ENABLE_DB_BACKUP: ${{ inputs.enable_db_backup }}
+        run: |
+          set -euo pipefail
+          ssh -p "$REMOTE_PORT" -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR \
+            "$REMOTE_USER@$REMOTE_HOST" bash -s -- "$APP_NAME" "$SHORT_ENV" "$DEPLOY_PATH" "$BACKUP_TS" "$ENABLE_DB_BACKUP" <<'EOF'
+          set -euo pipefail
+          app_name="$1"
+          short_env="$2"
+          deploy_path="$3"
+          backup_ts="$4"
+          enable_db="$5"
+
+          backup_dir="$HOME/backups/${app_name}/${short_env}"
+          mkdir -p "$backup_dir"
+          chmod 700 "$HOME/backups" "$HOME/backups/${app_name}" "$backup_dir" 2>/dev/null || true
+
+          code_archive="${backup_dir}/code_${backup_ts}.tar.gz"
+          if [ -d "$deploy_path" ] && [ -n "$(ls -A "$deploy_path" 2>/dev/null)" ]; then
+            tar --exclude='storage/logs' --exclude='*.log' -czf "$code_archive" -C "$deploy_path" .
+            chmod 600 "$code_archive"
+            echo "PASS: Code backup created at $code_archive"
+          else
+            echo "INFO: $deploy_path is empty or new; skipping code backup."
+          fi
+
+          if [ "$enable_db" = "true" ]; then
+            env_file="$HOME/secrets/${app_name}/.env.${short_env}"
+            read_env() {
+              local key="$1"
+              local val
+              val="$(grep -E "^${key}=" "$env_file" | tail -n 1 | cut -d'=' -f2- | tr -d '\r' || true)"
+              val="${val#\"}"
+              val="${val%\"}"
+              val="${val#\'}"
+              val="${val%\'}"
+              printf '%s' "$val"
+            }
+            db_host="$(read_env DB_HOST)"
+            db_port="$(read_env DB_PORT)"
+            db_name="$(read_env DB_NAME)"
+            [ -z "$db_name" ] && db_name="$(read_env DB_DATABASE)"
+            db_user="$(read_env DB_USER)"
+            [ -z "$db_user" ] && db_user="$(read_env DB_USERNAME)"
+            db_pass="$(read_env DB_PASS)"
+            [ -z "$db_pass" ] && db_pass="$(read_env DB_PASSWORD)"
+            [ -z "$db_host" ] && db_host="127.0.0.1"
+            [ -z "$db_port" ] && db_port="3306"
+
+            if [ -z "$db_name" ] || [ -z "$db_user" ]; then
+              echo "::error::DB_NAME/DB_USER missing in $env_file for enable_db_backup=true."
+              exit 1
+            fi
+
+            mycnf="$(mktemp)"
+            trap 'rm -f "$mycnf"' EXIT
+            chmod 600 "$mycnf"
+            {
+              printf '[client]\n'
+              printf 'host=%s\n' "$db_host"
+              printf 'port=%s\n' "$db_port"
+              printf 'user=%s\n' "$db_user"
+              printf 'password=%s\n' "$db_pass"
+            } > "$mycnf"
+
+            db_archive="${backup_dir}/db_${backup_ts}.sql.gz"
+            mysqldump --defaults-extra-file="$mycnf" --single-transaction --routines --triggers "$db_name" | gzip -9 > "$db_archive"
+            chmod 600 "$db_archive"
+            echo "PASS: DB backup created at $db_archive"
+          fi
+          EOF
+
+      - name: Run pre-sync database migration (migrate_cmd)
+        if: ${{ inputs.migrate_cmd != '' }}
+        env:
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+          REMOTE_PORT: ${{ secrets.REMOTE_PORT || '22' }}
+          REMOTE_USER: ${{ secrets.REMOTE_USER }}
+          APP_NAME: ${{ inputs.app_name }}
+          SHORT_ENV: ${{ steps.meta.outputs.short_env }}
+          DEPLOY_PATH: ${{ inputs.deploy_path }}
+          MIGRATE_CMD: ${{ inputs.migrate_cmd }}
+        run: |
+          set -euo pipefail
+          # Guard early onboarding before scripts/migrate.php is rolled out in a portal repo
+          if [ "$MIGRATE_CMD" = "php scripts/migrate.php" ] && [ ! -f "scripts/migrate.php" ]; then
+            echo "SKIP: scripts/migrate.php is not yet present in caller repository."
+            exit 0
+          fi
+          ssh -p "$REMOTE_PORT" -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR \
+            "$REMOTE_USER@$REMOTE_HOST" bash -s -- "$APP_NAME" "$SHORT_ENV" "$DEPLOY_PATH" "$MIGRATE_CMD" <<'EOF'
+          set -euo pipefail
+          app_name="$1"
+          short_env="$2"
+          deploy_path="$3"
+          migrate_cmd="$4"
+
+          if [ ! -d "$deploy_path" ]; then
+            echo "SKIP: $deploy_path does not exist yet; skipping pre-sync migrate_cmd."
+            exit 0
+          fi
+          if [ "$migrate_cmd" = "php scripts/migrate.php" ] && [ ! -f "${deploy_path}/scripts/migrate.php" ]; then
+            echo "SKIP: ${deploy_path}/scripts/migrate.php not yet present on remote."
+            exit 0
+          fi
+
+          cd "$deploy_path"
+          export ACTS_ENV_FILE="$HOME/secrets/${app_name}/.env.${short_env}"
+          export TZ="Asia/Manila"
+          bash -lc "$migrate_cmd"
+          EOF
+
+      - name: Sync files via rsync --delete
+        env:
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+          REMOTE_PORT: ${{ secrets.REMOTE_PORT || '22' }}
+          REMOTE_USER: ${{ secrets.REMOTE_USER }}
+          DEPLOY_PATH: ${{ inputs.deploy_path }}
+          EXCLUDE_PATHS: ${{ inputs.exclude_paths }}
+        run: |
+          set -euo pipefail
+          ssh -p "$REMOTE_PORT" -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR \
+            "$REMOTE_USER@$REMOTE_HOST" "mkdir -p '$DEPLOY_PATH'"
+
+          rsync_args=(
+            -rlgoDzv
+            --delete
+            --exclude='.git/'
+            --exclude='.github/'
+            --exclude='.env'
+            --exclude='.env.*'
+            --exclude='storage/'
+            --exclude='uploads/'
+            --exclude='tests/'
+            --exclude='tools/'
+            --exclude='release-meta.json'
+          )
+
+          if [ -n "$EXCLUDE_PATHS" ]; then
+            while IFS= read -r pat; do
+              pat="$(printf '%s' "$pat" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+              [ -z "$pat" ] && continue
+              rsync_args+=("--exclude=${pat}")
+            done < <(printf '%s\n' "$EXCLUDE_PATHS" | tr ' ' '\n')
+          fi
+
+          rsync "${rsync_args[@]}" \
+            -e "ssh -p $REMOTE_PORT -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR" \
+            ./ "$REMOTE_USER@$REMOTE_HOST:${DEPLOY_PATH%/}/"
+
+      - name: Write non-secret release-meta.json and reset OPcache
+        env:
+          REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+          REMOTE_PORT: ${{ secrets.REMOTE_PORT || '22' }}
+          REMOTE_USER: ${{ secrets.REMOTE_USER }}
+          DEPLOY_PATH: ${{ inputs.deploy_path }}
+          SHORT_ENV: ${{ steps.meta.outputs.short_env }}
+          GIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          deployed_at_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ssh -p "$REMOTE_PORT" -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR \
+            "$REMOTE_USER@$REMOTE_HOST" bash -s -- "$DEPLOY_PATH" "$GIT_SHA" "$SHORT_ENV" "$deployed_at_utc" "$RUN_ID" <<'EOF'
+          set -euo pipefail
+          deploy_path="$1"
+          git_sha="$2"
+          short_env="$3"
+          deployed_at_utc="$4"
+          run_id="$5"
+
+          cat > "${deploy_path%/}/release-meta.json" <<JSON
+          {
+            "git_sha": "${git_sha}",
+            "short_env": "${short_env}",
+            "deployed_at_utc": "${deployed_at_utc}",
+            "github_run_id": "${run_id}"
+          }
+          JSON
+          chmod 644 "${deploy_path%/}/release-meta.json"
+
+          # Best-effort PHP OPcache reset (non-fatal if CLI OPcache is disabled)
+          if command -v php >/dev/null 2>&1; then
+            php -r 'if (function_exists("opcache_reset")) { @opcache_reset(); }' >/dev/null 2>&1 || true
+          fi
+          echo "PASS: Wrote ${deploy_path%/}/release-meta.json and triggered OPcache reset."
+          EOF
+
+      - name: Verify health_url HTTP 200 and security headers
+        env:
+          HEALTH_URL: ${{ inputs.health_url }}
+          APP_NAME: ${{ inputs.app_name }}
+          SHORT_ENV: ${{ steps.meta.outputs.short_env }}
+          DEPLOY_PATH: ${{ inputs.deploy_path }}
+          BACKUP_TS: ${{ steps.meta.outputs.backup_ts }}
+          ENABLE_DB_BACKUP: ${{ inputs.enable_db_backup }}
+        run: |
+          set -euo pipefail
+          headers_file="/tmp/health_headers_${GITHUB_RUN_ID}.txt"
+          http_code="$(curl -sS -L --max-time 20 -D "$headers_file" -o /dev/null -w '%{http_code}' "$HEALTH_URL" || printf '000')"
+          echo "Health check $HEALTH_URL -> HTTP $http_code"
+
+          if [ "$http_code" != "200" ]; then
+            echo "::error::Health check failed (HTTP $http_code) for $HEALTH_URL"
+            code_bak="\$HOME/backups/${APP_NAME}/${SHORT_ENV}/code_${BACKUP_TS}.tar.gz"
+            if [ "$ENABLE_DB_BACKUP" = "true" ]; then
+              db_bak="\$HOME/backups/${APP_NAME}/${SHORT_ENV}/db_${BACKUP_TS}.sql.gz"
+              echo "ROLLBACK COMMAND: ./rollback.sh ${APP_NAME} ${SHORT_ENV} ${DEPLOY_PATH} ${code_bak} ${db_bak}"
+            else
+              echo "ROLLBACK COMMAND: ./rollback.sh ${APP_NAME} ${SHORT_ENV} ${DEPLOY_PATH} ${code_bak}"
+            fi
+            exit 1
+          fi
+
+          # Report presence of baseline HTTP security headers
+          for hdr in "x-content-type-options" "x-frame-options" "referrer-policy" "strict-transport-security"; do
+            if grep -iEq "^${hdr}:" "$headers_file"; then
+              echo "PASS header: $hdr"
+            else
+              echo "::warning::Missing recommended security header on $HEALTH_URL: $hdr"
+            fi
+          done
+
+      - name: Run OWASP ZAP Baseline DAST (test environment only)
+        if: ${{ inputs.environment == 'test' && inputs.run_dast }}
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: ${{ inputs.health_url }}
+          allow_issue_writing: false
+          fail_action: false

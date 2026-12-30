@@ -1,0 +1,7 @@
+# ACTS CI DB-Free Unit Test Manifest
+# One repo-relative test script path per line (*.php, *.js, *.mjs, *.py).
+# Blank lines and lines starting with # are ignored.
+# Executed in reusable-ci-security.yml with DB_PORT=65530 so only DB-free tests run in CI.
+#
+# Example:
+# tests/example_self_check.php

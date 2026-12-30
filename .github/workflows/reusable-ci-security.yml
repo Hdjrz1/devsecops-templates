@@ -1,0 +1,320 @@
+name: Reusable CI Security & Quality Gates
+
+on:
+  workflow_call:
+    inputs:
+      stack:
+        description: Primary repository stack (php, node, python, flutter)
+        required: true
+        type: string
+      run_tests:
+        description: Run DB-free unit tests listed in .github/ci-test-manifest.txt
+        required: false
+        type: boolean
+        default: true
+      php_version:
+        description: PHP version for setup-php (default 8.2)
+        required: false
+        type: string
+        default: '8.2'
+      validate_skills:
+        description: Validate YAML frontmatter on any present .agents/skills/*/SKILL.md files
+        required: false
+        type: boolean
+        default: true
+      run_iac_scan:
+        description: Run Checkov IaC / GitHub Actions security scan
+        required: false
+        type: boolean
+        default: true
+      run_db_migration_test:
+        description: Run SQL Safety Lint and ephemeral MySQL 8.0 double-migrate idempotency check (Single-Owner DB repos only)
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  self-test:
+    name: Self-Test Reusable CI Validators
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout devsecops-templates
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Lint and self-test DevSecOps PHP helpers
+        run: |
+          php -l scripts/sql_safety_lint.php
+          php -l scripts/validate_skills.php
+          php scripts/sql_safety_lint.php --self-test
+          php scripts/validate_skills.php --self-test
+
+  ci-security:
+    name: DevSecOps Security, Lint & Test Gates
+    if: ${{ github.event_name == 'workflow_call' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout devsecops-templates helpers
+        uses: actions/checkout@v4
+        with:
+          repository: Hdjrz1/devsecops-templates
+          ref: v1
+          path: .devsecops-templates
+          fetch-depth: 1
+
+      - name: Block tracked .env files
+        run: |
+          tracked_env=$(git ls-files | grep -E '(^|/)\.env($|\..+)' | grep -Ev '(\.example|\.sample|\.template)$' || true)
+          if [ -n "$tracked_env" ]; then
+            echo "::error::Tracked .env file(s) detected:"
+            echo "$tracked_env"
+            exit 1
+          fi
+          echo "PASS: No tracked .env files."
+
+      - name: Run pinned OSS Gitleaks v8.21.2
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          chmod +x /tmp/gitleaks
+          /tmp/gitleaks detect --source . --no-banner --redact
+
+      - name: Run Semgrep SAST (p/owasp-top-ten)
+        run: |
+          python3 -m pip install --quiet semgrep
+          semgrep scan --config p/owasp-top-ten --error --metrics=off --exclude .devsecops-templates
+
+      - name: Setup PHP
+        if: ${{ inputs.stack == 'php' }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php_version }}
+          coverage: none
+
+      - name: Run PHP SCA (composer audit)
+        if: ${{ inputs.stack == 'php' && hashFiles('composer.lock') != '' }}
+        run: composer audit --locked --no-interaction
+
+      - name: Setup Node.js
+        if: ${{ inputs.stack == 'node' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run Node SCA (npm audit)
+        if: ${{ inputs.stack == 'node' && hashFiles('package-lock.json') != '' }}
+        run: npm audit --audit-level=high
+
+      - name: Setup Python
+        if: ${{ inputs.stack == 'python' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Python SCA (pip-audit)
+        if: ${{ inputs.stack == 'python' && hashFiles('requirements.txt') != '' }}
+        run: |
+          python3 -m pip install --quiet --upgrade pip pip-audit
+          pip-audit -r requirements.txt
+
+      - name: Setup Flutter
+        if: ${{ inputs.stack == 'flutter' }}
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Run Flutter static analysis
+        if: ${{ inputs.stack == 'flutter' && hashFiles('pubspec.yaml') != '' }}
+        run: |
+          flutter pub get
+          flutter analyze
+
+      - name: Trivy filesystem CVE scan (SARIF — public repos)
+        if: github.event.repository.visibility == 'public'
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          skip-dirs: .devsecops-templates
+          severity: CRITICAL,HIGH
+          format: sarif
+          output: trivy-results.sarif
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Upload Trivy SARIF to GitHub Security
+        if: github.event.repository.visibility == 'public'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-results.sarif
+
+      - name: Trivy filesystem CVE scan (blocking)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          skip-dirs: .devsecops-templates
+          severity: CRITICAL,HIGH
+          format: table
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Run Checkov IaC & GitHub Actions scan
+        if: ${{ inputs.run_iac_scan }}
+        run: |
+          python3 -m pip install --quiet checkov
+          checkov -d . --framework github_actions dockerfile --skip-path .devsecops-templates --compact --quiet
+
+      - name: Syntax lint (PHP, JS/ESM, Python)
+        run: |
+          set -euo pipefail
+          failed=0
+
+          # PHP lint across repo including tools/ and scripts/
+          while IFS= read -r -d '' f; do
+            if ! php -l "$f" >/dev/null; then
+              echo "::error::PHP syntax error in $f"
+              failed=1
+            fi
+          done < <(find . \( -path './.git' -o -path './vendor' -o -path './node_modules' -o -path './.devsecops-templates' \) -prune -o -type f -name '*.php' -print0)
+
+          # Node syntax lint with ESM fallback for browser ES modules
+          while IFS= read -r -d '' f; do
+            if ! err=$(node --check "$f" 2>&1); then
+              if printf '%s' "$err" | grep -Eq "Cannot use import statement|Unexpected token 'export'|export|import"; then
+                if ! node --input-type=module --check < "$f" >/dev/null 2>&1; then
+                  echo "::error::JS/ESM syntax error in $f"
+                  failed=1
+                fi
+              else
+                echo "::error::JS syntax error in $f: $err"
+                failed=1
+              fi
+            fi
+          done < <(find . \( -path './.git' -o -path './vendor' -o -path './node_modules' -o -path './.devsecops-templates' \) -prune -o -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.cjs' \) -print0)
+
+          # Python syntax lint
+          while IFS= read -r -d '' f; do
+            if ! python3 -m py_compile "$f"; then
+              echo "::error::Python syntax error in $f"
+              failed=1
+            fi
+          done < <(find . \( -path './.git' -o -path './venv' -o -path './.venv' -o -path './node_modules' -o -path './.devsecops-templates' \) -prune -o -type f -name '*.py' -print0)
+
+          exit "$failed"
+
+      - name: Validate .agents/skills YAML frontmatter
+        if: ${{ inputs.validate_skills }}
+        run: php .devsecops-templates/scripts/validate_skills.php .
+
+      - name: Run DB-free CI unit test manifest
+        if: ${{ inputs.run_tests }}
+        env:
+          DB_PORT: '65530'
+          TZ: Asia/Manila
+        run: |
+          set -euo pipefail
+          manifest=".github/ci-test-manifest.txt"
+          if [ ! -f "$manifest" ]; then
+            echo "SKIP: $manifest not found."
+            exit 0
+          fi
+          while IFS= read -r line || [ -n "$line" ]; do
+            entry=$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            [ -z "$entry" ] && continue
+            case "$entry" in \#*) continue ;; esac
+            if [ ! -f "$entry" ]; then
+              echo "::error::Manifest test file not found: $entry"
+              exit 1
+            fi
+            echo "Running $entry (DB_PORT=$DB_PORT)..."
+            case "$entry" in
+              *.php) php "$entry" ;;
+              *.js|*.mjs|*.cjs) node "$entry" ;;
+              *.py) python3 "$entry" ;;
+              *) echo "::error::Unsupported test file extension: $entry"; exit 1 ;;
+            esac
+          done < "$manifest"
+
+      - name: Gate 2 — Verify release PR evidence on tst
+        if: ${{ github.base_ref == 'tst' }}
+        run: |
+          if [ -f "scripts/jira_dev_gate.php" ]; then
+            php scripts/jira_dev_gate.php verify-release-pr
+          else
+            echo "SKIP: scripts/jira_dev_gate.php not yet rolled out in this repo."
+          fi
+
+  db-migration-dry-run:
+    name: SQL Safety Lint & MySQL 8.0 Migration Idempotency
+    if: ${{ github.event_name == 'workflow_call' && inputs.run_db_migration_test }}
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_password
+          MYSQL_DATABASE: acts_ci_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout devsecops-templates helpers
+        uses: actions/checkout@v4
+        with:
+          repository: Hdjrz1/devsecops-templates
+          ref: v1
+          path: .devsecops-templates
+          fetch-depth: 1
+
+      - name: Setup PHP for migration runner
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php_version }}
+          extensions: pdo_mysql, mysqli
+          coverage: none
+
+      - name: Run SQL Safety Lint
+        run: php .devsecops-templates/scripts/sql_safety_lint.php database/migrations
+
+      - name: Run scripts/migrate.php twice to verify idempotency
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: '3306'
+          DB_NAME: acts_ci_test
+          DB_DATABASE: acts_ci_test
+          DB_USER: root
+          DB_USERNAME: root
+          DB_PASS: ci_root_password
+          DB_PASSWORD: ci_root_password
+          TZ: Asia/Manila
+        run: |
+          if [ -f "scripts/migrate.php" ]; then
+            echo "=== Migration Pass 1 ==="
+            php scripts/migrate.php
+            echo "=== Migration Pass 2 (idempotency check) ==="
+            php scripts/migrate.php
+          else
+            echo "SKIP: scripts/migrate.php not yet rolled out in this repo."
+          fi

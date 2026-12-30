@@ -1,0 +1,94 @@
+name: Reusable Jira Cloud Sync
+
+on:
+  workflow_call:
+    inputs:
+      event_context:
+        description: Sync event context (pr_opened, deploy_dev, deploy_tst, deploy_prod)
+        required: true
+        type: string
+      target_transition:
+        description: Optional Jira transition name override
+        required: false
+        type: string
+        default: ''
+      message_url:
+        description: PR, workflow run, or deployment URL to link in Jira
+        required: false
+        type: string
+        default: ''
+      pr_title:
+        description: Pull request title or commit subject containing SCRUM-### keys
+        required: false
+        type: string
+        default: ''
+      head_ref:
+        description: Source branch or ref name
+        required: false
+        type: string
+        default: ''
+      is_draft:
+        description: Whether the PR is a draft (pr_opened -> In Progress instead of In Review)
+        required: false
+        type: boolean
+        default: false
+      environment:
+        description: Optional environment slug for remote link globalId (cicd:<repo>:<env>)
+        required: false
+        type: string
+        default: ''
+      commit_messages:
+        description: Optional commit message text for Jira key extraction
+        required: false
+        type: string
+        default: ''
+    secrets:
+      JIRA_BASE_URL:
+        required: false
+      JIRA_EMAIL:
+        required: false
+      JIRA_API_TOKEN:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  jira-sync:
+    name: Sync Jira Cloud Status & Links
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout devsecops-templates
+        uses: actions/checkout@v4
+        with:
+          repository: Hdjrz1/devsecops-templates
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'v1' }}
+          path: .devsecops-templates
+          fetch-depth: 1
+
+      - name: Self-test Jira sync script & commit-msg hook
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          php -l .devsecops-templates/scripts/jira_sync.php
+          php .devsecops-templates/scripts/jira_sync.php --self-test
+          sh -n .devsecops-templates/templates/githooks/commit-msg
+
+      - name: Run Jira Cloud Sync
+        if: github.event_name == 'workflow_call'
+        continue-on-error: true
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          EVENT_CONTEXT: ${{ inputs.event_context }}
+          TARGET_TRANSITION: ${{ inputs.target_transition }}
+          MESSAGE_URL: ${{ inputs.message_url }}
+          PR_TITLE: ${{ inputs.pr_title }}
+          HEAD_REF: ${{ inputs.head_ref }}
+          IS_DRAFT: ${{ inputs.is_draft }}
+          DEPLOY_ENV: ${{ inputs.environment }}
+          COMMIT_MESSAGES: ${{ inputs.commit_messages }}
+          REPO_NAME: ${{ github.repository }}
+        run: php .devsecops-templates/scripts/jira_sync.php
