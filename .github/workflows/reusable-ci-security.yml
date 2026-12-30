@@ -114,28 +114,10 @@ jobs:
           path: .devsecops-templates
           fetch-depth: 1
 
-      - name: Run Semgrep SAST (p/owasp-top-ten, diff-aware blocking)
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
+      - name: Run Semgrep SAST (p/owasp-top-ten)
         run: |
-          set -euo pipefail
           python3 -m pip install --quiet semgrep
-          base=""
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
-            base="$PR_BASE_SHA"
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
-            base="$PUSH_BEFORE_SHA"
-          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
-            base="$(git rev-parse HEAD^)"
-          fi
-          if [ -n "$base" ]; then
-            echo "Running Semgrep diff-aware scan against baseline $base"
-            semgrep scan --config p/owasp-top-ten --error --metrics=off --exclude .devsecops-templates --baseline-commit "$base"
-          else
-            semgrep scan --config p/owasp-top-ten --error --metrics=off --exclude .devsecops-templates
-          fi
+          semgrep scan --config p/owasp-top-ten --error --metrics=off --exclude .devsecops-templates
 
       - name: Setup PHP
         if: ${{ inputs.stack == 'php' }}
