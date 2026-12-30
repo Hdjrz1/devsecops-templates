@@ -141,13 +141,13 @@ jobs:
         run: npm audit --audit-level=high
 
       - name: Setup Python
-        if: ${{ inputs.stack == 'python' }}
+        if: ${{ inputs.stack == 'python' || hashFiles('requirements.txt') != '' }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Run Python SCA (pip-audit)
-        if: ${{ inputs.stack == 'python' && hashFiles('requirements.txt') != '' }}
+        if: ${{ hashFiles('requirements.txt') != '' }}
         run: |
           python3 -m pip install --quiet --upgrade pip pip-audit
           pip-audit -r requirements.txt
@@ -265,6 +265,7 @@ jobs:
             echo "Running $entry (DB_PORT=$DB_PORT)..."
             case "$entry" in
               *.php) php "$entry" ;;
+              *.test.js|*.test.mjs|*.test.cjs) node --test "$entry" ;;
               *.js|*.mjs|*.cjs) node "$entry" ;;
               *.py) python3 "$entry" ;;
               *) echo "::error::Unsupported test file extension: $entry"; exit 1 ;;
