@@ -76,7 +76,7 @@ jobs:
           sh -n .devsecops-templates/templates/githooks/commit-msg
 
       - name: Run Jira Cloud Sync
-        if: github.event_name == 'workflow_call'
+        if: github.event_name != 'workflow_dispatch'
         continue-on-error: true
         env:
           JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
