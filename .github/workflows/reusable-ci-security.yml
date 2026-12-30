@@ -198,7 +198,7 @@ jobs:
         if: ${{ inputs.run_iac_scan }}
         run: |
           python3 -m pip install --quiet checkov
-          checkov -d . --framework github_actions dockerfile --skip-path .devsecops-templates --compact --quiet
+          checkov -d . --framework github_actions dockerfile --skip-path .devsecops-templates --skip-path vendor --skip-path node_modules --compact --quiet
 
       - name: Syntax lint (PHP, JS/ESM, Python)
         run: |
