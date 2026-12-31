@@ -179,6 +179,7 @@ jobs:
         if: github.event.repository.visibility == 'public'
         uses: aquasecurity/trivy-action@v0.36.0
         with:
+          version: 'v0.77.0'
           scan-type: fs
           scan-ref: .
           skip-dirs: .devsecops-templates
@@ -197,6 +198,7 @@ jobs:
       - name: Trivy filesystem CVE scan (blocking)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
+          version: 'v0.77.0'
           scan-type: fs
           scan-ref: .
           skip-dirs: .devsecops-templates
