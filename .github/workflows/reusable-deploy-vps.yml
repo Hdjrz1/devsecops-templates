@@ -262,6 +262,17 @@ jobs:
             echo "SKIP: scripts/migrate.php is not yet present in caller repository."
             exit 0
           fi
+          # Ensure latest migrate.php and database/migrations/ are present on remote before pre-sync execution
+          if [ "$MIGRATE_CMD" = "php scripts/migrate.php" ]; then
+            ssh -p "$REMOTE_PORT" -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR \
+              "$REMOTE_USER@$REMOTE_HOST" "mkdir -p '${DEPLOY_PATH%/}/scripts' '${DEPLOY_PATH%/}/database/migrations'"
+            rsync -rlgoDz -e "ssh -p $REMOTE_PORT -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR" \
+              scripts/migrate.php "$REMOTE_USER@$REMOTE_HOST:${DEPLOY_PATH%/}/scripts/migrate.php"
+            if [ -d "database/migrations" ]; then
+              rsync -rlgoDz -e "ssh -p $REMOTE_PORT -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR" \
+                database/migrations/ "$REMOTE_USER@$REMOTE_HOST:${DEPLOY_PATH%/}/database/migrations/"
+            fi
+          fi
           ssh -p "$REMOTE_PORT" -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR \
             "$REMOTE_USER@$REMOTE_HOST" bash -s -- "$APP_NAME" "$SHORT_ENV" "$DEPLOY_PATH" "$MIGRATE_CMD" <<'EOF'
           set -euo pipefail

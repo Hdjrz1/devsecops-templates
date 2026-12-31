@@ -467,9 +467,17 @@ function migrate_make_pdo_store(PDO $pdo): array
             }
             return $rows;
         },
-        // MySQL DDL implicitly commits, so never wrap arbitrary migration SQL in a PDO transaction.
+        // MySQL DDL implicitly commits; use query() + drain rowsets so PREPARE/EXECUTE SELECT 1 never leaves unbuffered results (HY000/2014).
         'execSql' => static function (string $stmt) use ($pdo): void {
-            $pdo->exec($stmt);
+            $res = $pdo->query($stmt);
+            if ($res instanceof PDOStatement) {
+                do {
+                    if ($res->columnCount() > 0) {
+                        $res->fetchAll();
+                    }
+                } while ($res->nextRowset());
+                $res->closeCursor();
+            }
         },
         'recordApplied' => static function (array $row) use ($pdo): void {
             $stmt = $pdo->prepare(
@@ -484,6 +492,13 @@ function migrate_make_pdo_store(PDO $pdo): array
                 ':applied_by' => $row['applied_by'],
                 ':transaction_id' => $row['transaction_id'],
             ]);
+        },
+        'hasExistingTables' => static function () use ($pdo): bool {
+            $stmt = $pdo->query(
+                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME <> 'schema_migrations'"
+            );
+            return $stmt !== false && (int) $stmt->fetchColumn() > 0;
         },
     ];
 }
@@ -583,6 +598,18 @@ function migrate_run(string $dir, array $store, array $opts = []): int
     if ($pending === []) {
         fwrite(STDOUT, "OK: 0 pending migrations (idempotent).\n");
         return 0;
+    }
+
+    // Never execute destructive DROP TABLE DDL from 000_baseline.sql on a populated database.
+    if (
+        in_array(MIGRATE_BASELINE_FILE, $pending, true)
+        && isset($store['hasExistingTables'])
+        && is_callable($store['hasExistingTables'])
+        && ($store['hasExistingTables'])()
+    ) {
+        ($store['recordApplied'])($recordMeta(MIGRATE_BASELINE_FILE, $checksums[MIGRATE_BASELINE_FILE]['checksum']));
+        $pending = array_values(array_filter($pending, static fn (string $f): bool => $f !== MIGRATE_BASELINE_FILE));
+        fwrite(STDOUT, "AUTO-BASELINE: Existing database detected; marked " . MIGRATE_BASELINE_FILE . " applied (zero DROP TABLE DDL executed).\n");
     }
 
     foreach ($pending as $filename) {
