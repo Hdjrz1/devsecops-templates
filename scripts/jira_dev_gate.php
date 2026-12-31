@@ -8,6 +8,7 @@ declare(strict_types=1);
  * Subcommands:
  *   php scripts/jira_dev_gate.php verify-release-pr
  *   php scripts/jira_dev_gate.php audit-sprint <SPRINT_ID> [--offline=<path>] [--json]
+ *   php scripts/jira_dev_gate.php start <SCRUM-###> --slug=<short-slug> [--repo=<path>] [--dry-run]
  *   php scripts/jira_dev_gate.php --self-test
  */
 
@@ -888,6 +889,218 @@ function gate_cmd_audit_sprint(array $parsed): int
     return 0;
 }
 
+// --- Gate-1: start Pre-Development Start Gate (SCRUM-760) ---
+
+function gate_validate_scrum_key(string $key): ?string
+{
+    $trimmed = strtoupper(trim($key));
+    return preg_match('/^SCRUM-\d+$/', $trimmed) === 1 ? $trimmed : null;
+}
+
+function gate_validate_slug(string $slug): bool
+{
+    return preg_match('/^[a-z0-9][a-z0-9-]{1,40}$/', $slug) === 1;
+}
+
+function gate_format_manila_iso(?int $ts = null): string
+{
+    return date('Y-m-d\TH:i:s.000O', $ts ?? time());
+}
+
+/**
+ * Evaluates Gate-1 start preconditions for a Jira issue payload.
+ *
+ * @param array<string, mixed> $issue
+ * @return array{ok: bool, blockers: list<string>, rework_resume: bool, existing_start: string, current_status: string}
+ */
+function gate_evaluate_start_preconditions(array $issue): array
+{
+    $fields = is_array($issue['fields'] ?? null) ? $issue['fields'] : [];
+    $currentStatus = trim((string) ($fields['status']['name'] ?? ''));
+    $existingStart = trim((string) ($fields['customfield_10050'] ?? ''));
+    $blockers = [];
+    $links = is_array($fields['issuelinks'] ?? null) ? $fields['issuelinks'] : [];
+    foreach ($links as $link) {
+        if (!is_array($link)) {
+            continue;
+        }
+        $typeInward = strtolower((string) ($link['type']['inward'] ?? ''));
+        if (isset($link['inwardIssue']) && is_array($link['inwardIssue']) && str_contains($typeInward, 'blocked by')) {
+            $bKey = strtoupper((string) ($link['inwardIssue']['key'] ?? ''));
+            $bStatus = trim((string) ($link['inwardIssue']['fields']['status']['name'] ?? 'Unknown'));
+            if ($bKey !== '' && !gate_is_blocker_resolved($bStatus)) {
+                $blockers[] = "{$bKey} ({$bStatus})";
+            }
+        }
+    }
+    return [
+        'ok' => $blockers === [],
+        'blockers' => $blockers,
+        'rework_resume' => $existingStart !== '',
+        'existing_start' => $existingStart,
+        'current_status' => $currentStatus,
+    ];
+}
+
+/**
+ * @return array<string, mixed>
+ */
+function gate_build_rework_resume_adf(string $issueKey, string $branch, string $existingStart, string $stamp): array
+{
+    return gate_adf_doc([[
+        'type' => 'paragraph',
+        'content' => [
+            ['type' => 'text', 'text' => "[REWORK-RESUME | {$stamp}]", 'marks' => [['type' => 'strong']]],
+            ['type' => 'text', 'text' => " Resuming {$issueKey} on {$branch} (original customfield_10050 preserved: {$existingStart})."],
+        ],
+    ]]);
+}
+
+/**
+ * @param array<string, mixed> $receipt
+ */
+function gate_write_started_receipt(string $gitDir, array $receipt): string
+{
+    $gateDir = rtrim($gitDir, "\\/") . DIRECTORY_SEPARATOR . 'acts-gate';
+    if (!is_dir($gateDir) && !mkdir($gateDir, 0755, true) && !is_dir($gateDir)) {
+        throw new RuntimeException("Failed to create gate receipt directory: {$gateDir}");
+    }
+    $path = $gateDir . DIRECTORY_SEPARATOR . strtoupper((string) $receipt['key']) . '.started';
+    $json = json_encode($receipt, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+    if (file_put_contents($path, $json) === false) {
+        throw new RuntimeException("Failed to write gate receipt: {$path}");
+    }
+    return $path;
+}
+
+/**
+ * @param array{positional: list<string>, options: array<string, string|true>} $parsed
+ */
+function gate_cmd_start(array $parsed): int
+{
+    $key = gate_validate_scrum_key((string) ($parsed['positional'][0] ?? ''));
+    $slug = trim((string) (is_string($parsed['options']['slug'] ?? null) ? $parsed['options']['slug'] : ''));
+    $repoDir = trim((string) (is_string($parsed['options']['repo'] ?? null) ? $parsed['options']['repo'] : (getcwd() ?: '.')));
+    $dryRun = isset($parsed['options']['dry-run']);
+
+    if ($key === null || !gate_validate_slug($slug)) {
+        fwrite(STDERR, "GATE-1 FAIL: Usage: php scripts/jira_dev_gate.php start <SCRUM-###> --slug=<lowercase-hyphen-slug> [--repo=<path>] [--dry-run]\n");
+        return 1;
+    }
+
+    $cfg = gate_load_jira_config();
+    if (!$cfg['configured']) {
+        fwrite(STDERR, "GATE-1 FAIL (HALT): Missing Jira credentials (JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN).\n");
+        return 1;
+    }
+
+    $issueUrl = "{$cfg['JIRA_BASE_URL']}/rest/api/3/issue/" . rawurlencode($key);
+    $issueRes = gate_http_request('GET', "{$issueUrl}?fields=status,summary,issuelinks,customfield_10050", $cfg);
+    if (!$issueRes['ok'] || !is_array($issueRes['body'])) {
+        fwrite(STDERR, "GATE-1 FAIL (HALT): Could not fetch {$key} ({$issueRes['error']}).\n");
+        return 1;
+    }
+
+    $check = gate_evaluate_start_preconditions($issueRes['body']);
+    if (!$check['ok']) {
+        fwrite(STDERR, "GATE-1 FAIL (HALT): {$key} has unresolved blocker(s): " . implode(', ', $check['blockers']) . "\n");
+        return 1;
+    }
+
+    $branch = "feature/{$key}-{$slug}";
+    $isoNow = gate_format_manila_iso();
+    $stamp = date('Y-m-d H:i +08:00');
+    $effectiveStart = $check['rework_resume'] ? $check['existing_start'] : $isoNow;
+
+    if ($dryRun) {
+        $action = $check['rework_resume']
+            ? "preserve customfield_10050 ({$check['existing_start']}) + post [REWORK-RESUME | {$stamp}]"
+            : "set customfield_10050={$isoNow}";
+        $trAction = strtolower($check['current_status']) === 'in progress'
+            ? "keep 'In Progress'"
+            : "transition '{$check['current_status']}' -> 'In Progress' (ID 21)";
+        fwrite(STDOUT, "GATE-1 DRY-RUN PASS: {$key} unblocked | {$action} | {$trAction} | branch={$branch}\n");
+        return 0;
+    }
+
+    // 1. Write customfield_10050 (or preserve + post [REWORK-RESUME] on rework bounce).
+    if (!$check['rework_resume']) {
+        $putRes = gate_http_request('PUT', $issueUrl, $cfg, ['fields' => ['customfield_10050' => $isoNow]]);
+        if (!$putRes['ok']) {
+            fwrite(STDERR, "GATE-1 FAIL (HALT): Failed to set customfield_10050 on {$key} ({$putRes['error']}).\n");
+            return 1;
+        }
+    } else {
+        $resumeAdf = gate_build_rework_resume_adf($key, $branch, $check['existing_start'], $stamp);
+        $cmRes = gate_http_request('POST', "{$issueUrl}/comment", $cfg, ['body' => $resumeAdf]);
+        if (!$cmRes['ok']) {
+            fwrite(STDERR, "GATE-1 FAIL (HALT): Failed to post [REWORK-RESUME] comment on {$key} ({$cmRes['error']}).\n");
+            return 1;
+        }
+    }
+
+    // 2. Transition To Do -> In Progress (transition ID 21) if not already In Progress.
+    if (strtolower($check['current_status']) !== 'in progress') {
+        $trList = gate_http_request('GET', "{$issueUrl}/transitions", $cfg);
+        if (!$trList['ok'] || !is_array($trList['body']['transitions'] ?? null)) {
+            fwrite(STDERR, "GATE-1 FAIL (HALT): Could not fetch transitions for {$key} ({$trList['error']}).\n");
+            return 1;
+        }
+        $has21 = false;
+        foreach ($trList['body']['transitions'] as $t) {
+            if (is_array($t) && (string) ($t['id'] ?? '') === '21') {
+                $has21 = true;
+                break;
+            }
+        }
+        if (!$has21) {
+            fwrite(STDERR, "GATE-1 FAIL (HALT): Transition ID 21 (In Progress) not available from '{$check['current_status']}' on {$key}.\n");
+            return 1;
+        }
+        $postTr = gate_http_request('POST', "{$issueUrl}/transitions", $cfg, ['transition' => ['id' => '21']]);
+        if (!$postTr['ok']) {
+            fwrite(STDERR, "GATE-1 FAIL (HALT): Failed to transition {$key} to In Progress ({$postTr['error']}).\n");
+            return 1;
+        }
+    }
+
+    // 3. Checkout/create feature/SCRUM-###-<slug> from latest origin/dev and write receipt.
+    $fetch = gate_exec_git($repoDir, ['fetch', 'origin', 'dev']);
+    if ($fetch['code'] !== 0) {
+        fwrite(STDERR, 'GATE-1 FAIL (HALT): git fetch origin dev failed: ' . trim($fetch['stderr']) . "\n");
+        return 1;
+    }
+
+    $exists = gate_exec_git($repoDir, ['show-ref', '--verify', '--quiet', "refs/heads/{$branch}"]);
+    $co = $exists['code'] === 0
+        ? gate_exec_git($repoDir, ['checkout', $branch])
+        : gate_exec_git($repoDir, ['checkout', '-b', $branch, 'origin/dev']);
+    if ($co['code'] !== 0) {
+        fwrite(STDERR, "GATE-1 FAIL (HALT): git checkout {$branch} failed: " . trim($co['stderr']) . "\n");
+        return 1;
+    }
+
+    $gd = gate_exec_git($repoDir, ['rev-parse', '--git-dir']);
+    if ($gd['code'] !== 0 || trim($gd['stdout']) === '') {
+        fwrite(STDERR, "GATE-1 FAIL (HALT): Could not resolve git dir in {$repoDir}.\n");
+        return 1;
+    }
+    $gitDirRaw = trim($gd['stdout']);
+    $isAbs = str_starts_with($gitDirRaw, '/') || preg_match('/^[A-Za-z]:[\\\\\/]/', $gitDirRaw) === 1;
+    $gitDir = $isAbs ? $gitDirRaw : rtrim($repoDir, "\\/") . DIRECTORY_SEPARATOR . $gitDirRaw;
+
+    $receiptPath = gate_write_started_receipt($gitDir, [
+        'key' => $key,
+        'branch' => $branch,
+        'started_at' => $isoNow,
+        'customfield_10050' => $effectiveStart,
+        'rework_resume' => $check['rework_resume'],
+    ]);
+
+    fwrite(STDOUT, "GATE-1 PASS: {$key} started on {$branch} | customfield_10050={$effectiveStart} | receipt={$receiptPath}\n");
+    return 0;
+}
+
 // --- Self-Test ---
 
 function gate_assert(bool $cond, string $label): void
@@ -982,7 +1195,60 @@ MD;
     gate_assert(str_contains($rendered, '| Key | Repo(s) | Title | Status | Assignee | SP | Priority | GWT AC? | Blocked By | Blocks | Ready? |'), 'renders exact 11-column header');
     gate_assert(str_contains($rendered, 'GATE 0 (HALT)'), 'renders GATE 0 (HALT) notice');
 
-    fwrite(STDOUT, "PASS: jira_dev_gate.php self-test passed (verify-release-pr + audit-sprint).\n");
+    // 6. Gate-1 start preconditions, timestamp, slug & receipt
+    gate_assert(gate_validate_scrum_key('scrum-760') === 'SCRUM-760', 'normalizes valid SCRUM key');
+    gate_assert(gate_validate_scrum_key('OPS-1') === null, 'rejects non-SCRUM key');
+    gate_assert(gate_validate_slug('start-gate-1'), 'accepts valid lowercase slug');
+    gate_assert(!gate_validate_slug('Bad_Slug!'), 'rejects invalid slug');
+    $iso = gate_format_manila_iso(1735603200);
+    gate_assert(preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000\+0800$/', $iso) === 1, 'formats ISO-8601 Asia/Manila +0800 timestamp');
+
+    $startOk = gate_evaluate_start_preconditions([
+        'fields' => [
+            'status' => ['name' => 'To Do'],
+            'customfield_10050' => '',
+            'issuelinks' => [[
+                'type' => ['inward' => 'is blocked by', 'outward' => 'blocks'],
+                'inwardIssue' => ['key' => 'SCRUM-759', 'fields' => ['status' => ['name' => 'In Review']]],
+            ]],
+        ],
+    ]);
+    gate_assert($startOk['ok'] && !$startOk['rework_resume'], 'unblocked start passes without rework flag');
+
+    $startBlocked = gate_evaluate_start_preconditions([
+        'fields' => [
+            'status' => ['name' => 'To Do'],
+            'issuelinks' => [[
+                'type' => ['inward' => 'is blocked by', 'outward' => 'blocks'],
+                'inwardIssue' => ['key' => 'SCRUM-713', 'fields' => ['status' => ['name' => 'To Do']]],
+            ]],
+        ],
+    ]);
+    gate_assert(!$startBlocked['ok'] && str_contains($startBlocked['blockers'][0], 'SCRUM-713'), 'start rejects unresolved blocker');
+
+    $startRework = gate_evaluate_start_preconditions([
+        'fields' => [
+            'status' => ['name' => 'In Progress'],
+            'customfield_10050' => '2026-12-30T09:00:00.000+0800',
+            'issuelinks' => [],
+        ],
+    ]);
+    gate_assert($startRework['ok'] && $startRework['rework_resume'] && $startRework['existing_start'] === '2026-12-30T09:00:00.000+0800', 'rework resume preserves existing customfield_10050');
+    $resumeAdf = gate_build_rework_resume_adf('SCRUM-760', 'feature/SCRUM-760-fix', $startRework['existing_start'], '2026-12-31 10:00 +08:00');
+    gate_assert(str_contains(gate_adf_to_text($resumeAdf), '[REWORK-RESUME | 2026-12-31 10:00 +08:00]'), 'rework ADF includes [REWORK-RESUME] stamp');
+
+    $tmpGit = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'acts_gate_receipt_' . bin2hex(random_bytes(4));
+    mkdir($tmpGit, 0755, true);
+    try {
+        $rp = gate_write_started_receipt($tmpGit, ['key' => 'SCRUM-760', 'branch' => 'feature/SCRUM-760-demo', 'started_at' => $iso, 'customfield_10050' => $iso, 'rework_resume' => false]);
+        gate_assert(is_file($rp) && str_contains((string) file_get_contents($rp), '"SCRUM-760"'), 'writes .started receipt file');
+    } finally {
+        @unlink($tmpGit . '/acts-gate/SCRUM-760.started');
+        @rmdir($tmpGit . '/acts-gate');
+        @rmdir($tmpGit);
+    }
+
+    fwrite(STDOUT, "PASS: jira_dev_gate.php self-test passed (verify-release-pr + audit-sprint + start).\n");
     return 0;
 }
 
@@ -1008,7 +1274,10 @@ if (PHP_SAPI === 'cli' && (defined('ACTS_JIRA_GATE_FORWARDED') || realpath($_SER
     if ($cmd === 'audit-sprint') {
         exit(gate_cmd_audit_sprint($parsed));
     }
+    if ($cmd === 'start') {
+        exit(gate_cmd_start($parsed));
+    }
 
-    fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php <verify-release-pr|audit-sprint|--self-test>\n");
+    fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php <verify-release-pr|audit-sprint|start|--self-test>\n");
     exit(1);
 }
