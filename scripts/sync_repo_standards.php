@@ -198,7 +198,11 @@ function run_self_test(string $templatesRoot): int
             return 1;
         }
 
-        if (!is_file($tmp . '/.agents/rules/acts-delivery-gates.md') || !is_file($tmp . '/.agents/skills/antigravity-jira-story-dev/SKILL.md')) {
+        if (!is_file($tmp . '/.agents/rules/acts-delivery-gates.md')
+            || !is_file($tmp . '/.agents/skills/antigravity-jira-story-dev/SKILL.md')
+            || !is_file($tmp . '/.agents/skills/antigravity-sprint-regression/SKILL.md')
+            || !is_file($tmp . '/.agents/skills/antigravity-sprint-regression/references/phase-playbooks.md')
+        ) {
             fwrite(STDERR, "FAIL: central .agents/ templates were not synced.\n");
             return 1;
         }
