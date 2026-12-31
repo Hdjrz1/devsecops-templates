@@ -29,7 +29,14 @@ Standardized Module-1 delivery workflow for all ACTS Colleges repositories (`Hdj
 
 ## Phase 1 — Pre-Development Start Gate (Gate 1)
 
-_Pending `SCRUM-760`._
+1. Run:
+   ```bash
+   php scripts/jira_dev_gate.php start SCRUM-### --slug=<short-slug>
+   ```
+2. Verifies all inward `Blocks` links are at least `In Review` (`In Review`, `UAT Test`, or `Done`).
+3. Sets `customfield_10050` in ISO-8601 `Asia/Manila` (`YYYY-MM-DDTHH:mm:ss.000+0800`); if already set (rework bounce from `UAT Test`), preserves it and posts `[REWORK-RESUME | YYYY-MM-DD HH:mm +08:00]`.
+4. Transitions `To Do -> In Progress` (ID `21`), checks out `feature/SCRUM-###-<short-slug>` from latest `origin/dev`, and writes `.git/acts-gate/SCRUM-###.started` (enforced by `templates/githooks/pre-commit`).
+5. **GATE 1 (HALT):** If `start` exits non-zero (HTTP 4xx/5xx, missing token, or unresolved blocker), halt immediately with zero codebase edits permitted.
 
 ## Phase 2 — Pre-Code 4-Phase Plan (`[GATE-PLAN]`)
 

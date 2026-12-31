@@ -1,0 +1,40 @@
+#!/usr/bin/env sh
+set -eu
+
+# Explicit bypass for non-ticket chores (paired with [SKIP-JIRA] in commit-msg).
+if [ "${ACTS_SKIP_JIRA:-0}" = "1" ]; then
+    exit 0
+fi
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+if [ -z "$branch" ]; then
+    exit 0
+fi
+
+# Only enforce the Gate-1 receipt on feature/SCRUM-###-* branches.
+case "$branch" in
+    dev|tst|main|master|hotfix/*)
+        exit 0
+        ;;
+    feature/[Ss][Cc][Rr][Uu][Mm]-[0-9]*)
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+
+key=$(printf '%s\n' "$branch" | sed -E 's|^feature/([Ss][Cc][Rr][Uu][Mm]-[0-9]+).*|\1|' | tr '[:lower:]' '[:upper:]')
+git_dir=$(git rev-parse --git-dir)
+receipt="$git_dir/acts-gate/${key}.started"
+
+if [ -f "$receipt" ]; then
+    exit 0
+fi
+
+cat >&2 <<EOF
+pre-commit: GATE 1 FAIL — missing start receipt for ${key} on branch '${branch}'.
+Expected file: ${receipt}
+Run first: php scripts/jira_dev_gate.php start ${key} --slug=<short-slug>
+For non-ticket chores only, pass ACTS_SKIP_JIRA=1 (with [SKIP-JIRA] in the commit subject).
+EOF
+exit 1

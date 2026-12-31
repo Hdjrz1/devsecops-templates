@@ -103,7 +103,8 @@ jobs:
 - `templates/AGENTS.md` — compact repo-root agent guide pointing to synced local rules and skills.
 - `templates/agents/rules/acts-delivery-gates.md` — `trigger: always_on` Jira constants and delivery gate halt guardrails.
 - `templates/agents/skills/antigravity-jira-story-dev/SKILL.md` — Module-1 sprint delivery skill (`audit-sprint` Phase 0 / Gate 0).
-- `scripts/jira_dev_gate.php` — centralized Jira delivery gate runner (`verify-release-pr`, `audit-sprint`, `--self-test`).
+- `scripts/jira_dev_gate.php` — centralized Jira delivery gate runner (`verify-release-pr`, `audit-sprint`, `start`, `--self-test`).
+- `templates/githooks/pre-commit` — LF-safe Gate-1 receipt guard for `feature/SCRUM-###-*` branches (requires `.git/acts-gate/SCRUM-###.started`; `ACTS_SKIP_JIRA=1` bypass for `[SKIP-JIRA]` chores).
 - `scripts/sync_repo_standards.php` — idempotently syncs `.githooks/commit-msg`, `.github/PULL_REQUEST_TEMPLATE.md`, `CONSTRAINTS.md`, `scripts/jira_dev_gate.php`, and `.agents/rules/` into any ACTS portal repo (`php scripts/sync_repo_standards.php <repo_path>`).
 - `templates/caller-pipeline.yml` — thin `.github/workflows/pipeline.yml` caller wiring CI security, VPS deploy, and Jira sync on `@v1`.
 - `templates/rollback.sh` — Hostinger KVM 8 code + optional DB rollback script using `chmod 600` `--defaults-extra-file`.
