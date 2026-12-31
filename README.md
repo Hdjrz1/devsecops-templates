@@ -8,7 +8,7 @@ Centralized, **public, zero-secret** reusable GitHub Actions workflows for ACTS 
 
 ### CI Security & Quality Gates (`reusable-ci-security.yml`)
 
-Runs least-privilege (`contents: read`, `security-events: write`) DevSecOps gates on every PR: tracked-`.env` blocker, pinned OSS Gitleaks `v8.21.2`, Semgrep SAST (`p/owasp-top-ten`), stack SCA (`composer audit` / `npm audit` / `pip-audit` / `flutter analyze`), Trivy fs (`CRITICAL,HIGH`), Checkov IaC/GitHub Actions scan, PHP/JS-ESM/Python syntax linting, `.agents/skills/*/SKILL.md` frontmatter validation, DB-free `.github/ci-test-manifest.txt` unit tests (`DB_PORT=65530`), Gate-2 `tst` PR verification (`scripts/jira_dev_gate.php`), and optional SQL Safety Lint + ephemeral MySQL 8.0 double-migrate idempotency checks (Single-Owner DB repos only).
+Runs least-privilege (`contents: read`, `security-events: write`) DevSecOps gates on every PR: tracked-`.env` blocker, pinned OSS Gitleaks `v8.30.1`, Semgrep SAST (`p/owasp-top-ten`), stack SCA (`composer audit` / `npm audit` / `pip-audit` / `flutter analyze`), Trivy fs (`CRITICAL,HIGH`), Checkov IaC/GitHub Actions scan, PHP/JS-ESM/Python syntax linting, `.agents/skills/*/SKILL.md` frontmatter validation, DB-free `.github/ci-test-manifest.txt` unit tests (`DB_PORT=65530`), Gate-2 `tst` PR verification (`scripts/jira_dev_gate.php`), and optional SQL Safety Lint + ephemeral MySQL 8.0 double-migrate idempotency checks (Single-Owner DB repos only).
 
 ```yaml
 permissions:
