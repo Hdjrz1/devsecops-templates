@@ -4,9 +4,12 @@
 - Verify `tst` safety contract (`actscolleges_test`, `actscolleges_library_test`, `Main`/`Annex A`/`Annex B`, `QA-*` accounts, `SCRUM-516` SMS/SMTP whitelists, Google `qa_sandbox`).
 - Run `php scripts/preflight_tst_smoke.php --manifest=<manifest_path>` and confirm `GATE-3 PASS` across `employee`, `library`, `student`, `parent`, `admission`, `public`, `careers` (`tst-careers.actscolleges.edu.ph`), and conditional `rfid`.
 
-## Phase 2 — Direct Story & Negative-Path Verification (US-8)
-- Test every US-4 Acceptance Criterion on `tst` for each story in `stories[]`.
-- Include negative/tamper checks (missing/invalid CSRF, unauthorized role `403`, invalid input `422`) and verify persisted DB/audit state (`transaction_id`, `Asia/Manila +08:00`).
+## Phase 2 — Direct Story & Negative-Path Verification (US-8 / Phase 8A)
+- Run `php scripts/verify_direct_stories_tst.php --manifest=<manifest_path> --checks=<checks_path> --out=<report_path>` (use `--dry-run` first to validate 1:1 `SCRUM-### + AC-#` mapping).
+- Test every US-4 Acceptance Criterion on `tst` for each story in `stories[]`, traced 1:1 by `SCRUM-### + AC-#`.
+- Execute at least one invalid-input/boundary payload (clean HTTP `400`/`422` JSON, zero PHP stack trace leak) and one missing/invalid CSRF token mutation probe (fail-closed HTTP `403`).
+- Confirm persisted DB state via fresh uncached readback (including cross-portal SSOT readback) alongside an immutable `transaction_id` (`+08:00`) audit entry in `audit_logs` / `ops_portal_audit_events`.
+- Strict Runtime Evidence Rule: zero checks may be marked `PASS` from code reading alone — every verdict (`PASS`, `FAIL`, `BLOCKED`, `SKIPPED`) logs live `tst` HTTP status, redacted observation, or `transaction_id`.
 
 ## Phase 3 — Adjacent, Critical-Path & 3-Campus RBAC/IDOR Sweep (US-9)
 - Exercise every `adjacent` and `critical_path` entry listed in `<manifest_path>`.
