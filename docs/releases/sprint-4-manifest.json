@@ -1,0 +1,358 @@
+{
+    "sprint_id": "4",
+    "manila_prepared_at": "2026-12-31T22:27:18+08:00",
+    "verified_story_count": 23,
+    "verified_stories": [
+        {
+            "key": "SCRUM-667",
+            "summary": "[OPS-GHJIRA] Build reusable-deploy-vps.yml, caller-pipeline.yml & rollback.sh, Tag @v1 & Onboard DB-Owner Portals onto Dev",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates",
+                "employee",
+                "library"
+            ]
+        },
+        {
+            "key": "SCRUM-668",
+            "summary": "[OPS-GHJIRA] Onboard RFID Campus Gate (Node 20 + Python 3.12) onto devsecops-templates@v1 (Dev) & Versioned Release ZIP Packaging",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates",
+                "rfid"
+            ]
+        },
+        {
+            "key": "SCRUM-555",
+            "summary": "[OPS-DB] Author templates/migrate.php, Baseline 000_baseline.sql (Employee & Library), Fix Prod Naming Corruption & Reconcile Schema Drift on Dev",
+            "status": "In Review",
+            "repos": [
+                "employee",
+                "library"
+            ]
+        },
+        {
+            "key": "SCRUM-516",
+            "summary": "[SEC-GOLIVE] External ~/secrets .env Loader, Zero-Leak /api/health.php, Safe HTTP 500 & Non-Prod SMS/Email Whitelist",
+            "status": "In Review",
+            "repos": []
+        },
+        {
+            "key": "SCRUM-556",
+            "summary": "[OPS-DB] Author & Dev-Verify Legacy latin1 to utf8mb4 Charset & Collation Unification Migrations",
+            "status": "In Review",
+            "repos": [
+                "employee",
+                "library"
+            ]
+        },
+        {
+            "key": "SCRUM-762",
+            "summary": "[OPS-FACTORY] Proof-of-Work Artifact Capture, Secret/PII Sanitizer, End Gate & Central Standards Sync Script",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-713",
+            "summary": "[OPS-GHJIRA] Author docs/STANDARDIZATION.md, Central CONSTRAINTS.md / AGENTS.md / acts-delivery-gates.md Templates & Align Workstations",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-759",
+            "summary": "[OPS-FACTORY] Sprint Backlog Readiness Audit, Foundations-First Queue & Gate 0 Halt (antigravity-jira-story-dev)",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-760",
+            "summary": "[OPS-FACTORY] Pre-Development Start Gate (To Do -> In Progress + customfield_10050 Manila Timestamp) & Branch Guard (Gate 1)",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-761",
+            "summary": "[OPS-FACTORY] Dual-Archetype 4-Phase Development Plan, Slice-by-Slice [P1..P4] Commits & Anti-Batching Live Progress Gate",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-757",
+            "summary": "[OPS-GHJIRA] Onboard Non-DB-Owner Web Portals (Student, Parent, Admission, Public & Careers) onto devsecops-templates@v1 (Dev) & Enable Branch Protection",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates",
+                "student",
+                "parent",
+                "admission",
+                "careers"
+            ]
+        },
+        {
+            "key": "SCRUM-512",
+            "summary": "[SEC-GOLIVE] Harden PDO Connectors (Remove Localhost Root Fallbacks, Probe Emulation) & Verify Transaction/SQLi Boundaries on Dev",
+            "status": "In Review",
+            "repos": []
+        },
+        {
+            "key": "SCRUM-513",
+            "summary": "[SEC-GOLIVE] Harden Multi-Campus RBAC, Ownership Guards, Audit Indexes & Event Bridge on Dev",
+            "status": "In Review",
+            "repos": []
+        },
+        {
+            "key": "SCRUM-514",
+            "summary": "[SEC-GOLIVE] Add Parent/Student CSRF Guards, Lock Parent CORS & Harden Upload Storage on Dev",
+            "status": "In Review",
+            "repos": [
+                "student",
+                "parent"
+            ]
+        },
+        {
+            "key": "SCRUM-515",
+            "summary": "[SEC-GOLIVE] Harden Session Cookie Flags (ACTS_*_SESSID), Fixation/Revocation & .htaccess Security Headers on Dev",
+            "status": "In Review",
+            "repos": []
+        },
+        {
+            "key": "SCRUM-763",
+            "summary": "[OPS-FACTORY] Multi-Repo Sprint Migration Manifest, Gate 2 CI Story-Evidence Blocker & tst Safety Contract",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-764",
+            "summary": "[OPS-FACTORY] Token-Guarded dev/tst Release Probe (health_probe_ext.php), Non-Dotfile Careers Check & Fail-Fast Pre-Flight Smoke Gate (Gate 3)",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates",
+                "careers"
+            ]
+        },
+        {
+            "key": "SCRUM-765",
+            "summary": "[OPS-FACTORY] Author Modular Antigravity Regression Skill (.agents/skills/antigravity-sprint-regression/SKILL.md), Tag v1.1.0 & Sync to Dev",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-664",
+            "summary": "[OPS-GHJIRA] Create Public Hdjrz1/devsecops-templates Repo, Connect Free GitHub for Jira (9 Repos) & Provision Secrets/Environments",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-663",
+            "summary": "[OPS-GHJIRA] Audit & Untrack Exposed .env Secrets, Remove Hardcoded Fallbacks, Harden .gitignore & Provision External ~/secrets (chmod 600)",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-665",
+            "summary": "[OPS-GHJIRA] Build reusable-jira-sync.yml, Native PHP scripts/jira_sync.php & Central Git Hook / PR Templates in devsecops-templates",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-666",
+            "summary": "[OPS-GHJIRA] Build reusable-ci-security.yml in devsecops-templates (Gitleaks, Semgrep, SCA, Trivy, Checkov, SQL Lint/MySQL 8 Dry-Run, Skill Check & Gate-2 Hook)",
+            "status": "In Review",
+            "repos": [
+                "devsecops-templates"
+            ]
+        },
+        {
+            "key": "SCRUM-179",
+            "summary": "[SCHED-FACIL] Normalize Canonical Campuses & 4-Tier Physical Facility Hierarchy",
+            "status": "In Review",
+            "repos": [
+                "employee"
+            ]
+        }
+    ],
+    "ordered_repositories": [
+        {
+            "order": 1,
+            "key": "employee",
+            "role": "db_owner",
+            "github": "Hdjrz1/employeeactscollegeseduph",
+            "dev_commit_sha": "3ee07195656a5dfe10c6e9c70bb05e1ed6644f0b",
+            "tst_base_url": "https://tst.employee.actscolleges.edu.ph",
+            "tst_health_url": "https://tst.employee.actscolleges.edu.ph/api/health.php",
+            "db_target": "actscolleges_test",
+            "story_keys": [
+                "SCRUM-667",
+                "SCRUM-555",
+                "SCRUM-556",
+                "SCRUM-179"
+            ]
+        },
+        {
+            "order": 2,
+            "key": "library",
+            "role": "db_owner",
+            "github": "Hdjrz1/libraryactscollegeseduph",
+            "dev_commit_sha": "0886d1ad30030666f4362026f705c83bed5ae0c5",
+            "tst_base_url": "https://tst.library.actscolleges.edu.ph",
+            "tst_health_url": "https://tst.library.actscolleges.edu.ph/api/health.php",
+            "db_target": "actscolleges_library_test",
+            "story_keys": [
+                "SCRUM-667",
+                "SCRUM-555",
+                "SCRUM-556"
+            ]
+        },
+        {
+            "order": 3,
+            "key": "student",
+            "role": "non_db_owner",
+            "github": "Hdjrz1/student-actscollegeseduph",
+            "dev_commit_sha": "483a609f08b32d69bb646cc1adaf8cda0b24f65c",
+            "tst_base_url": "https://tst.student.actscolleges.edu.ph",
+            "tst_health_url": "https://tst.student.actscolleges.edu.ph/api/health.php",
+            "db_target": null,
+            "story_keys": [
+                "SCRUM-757",
+                "SCRUM-514"
+            ]
+        },
+        {
+            "order": 4,
+            "key": "parent",
+            "role": "non_db_owner",
+            "github": "Hdjrz1/parent-actscollegeseduph",
+            "dev_commit_sha": "a63560a6b3b0e59f30d88f83f2a6863b04d3b374",
+            "tst_base_url": "https://tst.parent.actscolleges.edu.ph",
+            "tst_health_url": "https://tst.parent.actscolleges.edu.ph/api/health.php",
+            "db_target": null,
+            "story_keys": [
+                "SCRUM-757",
+                "SCRUM-514"
+            ]
+        },
+        {
+            "order": 5,
+            "key": "admission",
+            "role": "non_db_owner",
+            "github": "Hdjrz1/admissionactscollegeseduph",
+            "dev_commit_sha": "a936030a84478013638452b666c7643cd5e85c59",
+            "tst_base_url": "https://tst.admission.actscolleges.edu.ph",
+            "tst_health_url": "https://tst.admission.actscolleges.edu.ph/api/health.php",
+            "db_target": null,
+            "story_keys": [
+                "SCRUM-757"
+            ]
+        },
+        {
+            "order": 6,
+            "key": "public",
+            "role": "non_db_owner",
+            "github": "Hdjrz1/actscollegeseduph",
+            "dev_commit_sha": "f0c6d230f657a83936304b1e76099f6f737d5f81",
+            "tst_base_url": "https://tst.actscolleges.edu.ph",
+            "tst_health_url": "https://tst.actscolleges.edu.ph/api/health.php",
+            "db_target": null,
+            "story_keys": []
+        },
+        {
+            "order": 7,
+            "key": "careers",
+            "role": "non_db_owner",
+            "github": "Hdjrz1/careersactcollegeseduph",
+            "dev_commit_sha": "7895be0490dd893447dde2dd2a19f78a5ace2562",
+            "tst_base_url": "https://tst.careers.actscolleges.edu.ph",
+            "tst_health_url": "https://tst.careers.actscolleges.edu.ph/api/health.php",
+            "db_target": null,
+            "story_keys": [
+                "SCRUM-757",
+                "SCRUM-764"
+            ]
+        },
+        {
+            "order": 8,
+            "key": "rfid",
+            "role": "conditional_edge",
+            "github": "Hdjrz1/actscolleges-rfid",
+            "dev_commit_sha": "3386f679808fd56adfa6caf73024d4f78711e441",
+            "tst_base_url": "https://tst.rfid.actscolleges.edu.ph",
+            "tst_health_url": "https://tst.rfid.actscolleges.edu.ph/health",
+            "db_target": null,
+            "story_keys": [
+                "SCRUM-668"
+            ]
+        }
+    ],
+    "blast_radius": {
+        "direct": [
+            "devsecops-templates",
+            "employee",
+            "library",
+            "rfid",
+            "student",
+            "parent",
+            "admission",
+            "careers"
+        ],
+        "adjacent": [
+            "public"
+        ],
+        "critical_path": [
+            "SSOT DB migrations (employee: actscolleges_test, library: actscolleges_library_test)",
+            "Auth / Session / 3-Campus RBAC (Main, Annex A, Annex B)",
+            "Zero-leak /api/health.php probes & non-prod SMS/SMTP whitelists (SCRUM-516)",
+            "Gate-2 dev -> tst PR evidence verification"
+        ]
+    },
+    "tst_safety_contract": {
+        "isolated_db_targets": [
+            "actscolleges_test",
+            "actscolleges_library_test"
+        ],
+        "canonical_campuses": [
+            "Main",
+            "Annex A",
+            "Annex B"
+        ],
+        "qa_account_prefix": "QA-",
+        "qa_roles": [
+            "admin",
+            "registrar",
+            "faculty",
+            "librarian",
+            "student",
+            "parent",
+            "applicant"
+        ],
+        "messaging_whitelists": {
+            "macrokiosk_sms_whitelist": true,
+            "smtp_qa_whitelist": true,
+            "source_ticket": "SCRUM-516"
+        },
+        "google_sandbox_targets": {
+            "classroom": "qa_sandbox",
+            "forms": "qa_sandbox",
+            "meet": "qa_sandbox"
+        }
+    }
+}

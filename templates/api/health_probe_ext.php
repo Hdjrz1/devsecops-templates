@@ -118,9 +118,20 @@ function health_probe_ext_migrations(array $opts, string $appRoot): array
         $appliedCount = $appliedStmt ? (int) $appliedStmt->fetchColumn() : 0;
         $migDir = (string) ($opts['migrations_dir'] ?? ($appRoot . '/migrations'));
         $sqlFiles = is_dir($migDir) ? (glob(rtrim($migDir, "\\/") . '/*.sql') ?: []) : [];
+        $cutoffPath = rtrim($migDir, "\\/") . '/.baseline-cutoff';
+        $cutoff = [];
+        if (is_file($cutoffPath) && is_readable($cutoffPath)) {
+            foreach (file($cutoffPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+                $line = trim($line);
+                if ($line !== '' && !str_starts_with($line, '#')) {
+                    $cutoff[$line] = true;
+                }
+            }
+        }
+        $eligible = array_filter($sqlFiles, static fn (string $f): bool => !isset($cutoff[basename($f)]));
         return [
             'head' => is_string($head) && $head !== '' ? $head : null,
-            'pending' => max(0, count($sqlFiles) - $appliedCount),
+            'pending' => max(0, count($eligible) - $appliedCount),
         ];
     } catch (Throwable) {
         return ['head' => null, 'pending' => -1];
