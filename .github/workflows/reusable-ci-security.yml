@@ -32,6 +32,13 @@ on:
         required: false
         type: boolean
         default: false
+    secrets:
+      JIRA_BASE_URL:
+        required: false
+      JIRA_EMAIL:
+        required: false
+      JIRA_API_TOKEN:
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -55,15 +62,23 @@ jobs:
           php -l scripts/validate_skills.php
           php -l scripts/jira_sync.php
           php -l scripts/jira_dev_gate.php
+          php -l scripts/build_sprint_manifest.php
           php -l scripts/sync_repo_standards.php
+          php -l scripts/preflight_tst_smoke.php
           php -l templates/scripts/jira_dev_gate.php
+          php -l templates/api/health_probe_ext.php
+          php -l templates/migrate.php
           php scripts/sql_safety_lint.php --self-test
           php scripts/validate_skills.php --self-test
           php scripts/validate_skills.php .
           php scripts/jira_sync.php --self-test
           php scripts/jira_dev_gate.php --self-test
+          php scripts/build_sprint_manifest.php --self-test
           php scripts/sync_repo_standards.php --self-test
+          php scripts/preflight_tst_smoke.php --self-test
           php templates/scripts/jira_dev_gate.php --self-test
+          php templates/api/health_probe_ext.php --self-test
+          php templates/migrate.php --self-test
 
   ci-security:
     name: DevSecOps Security, Lint & Test Gates
@@ -85,7 +100,7 @@ jobs:
           fi
           echo "PASS: No tracked .env files."
 
-      - name: Run pinned OSS Gitleaks v8.21.2 (HEAD working tree + PR/push commit range)
+      - name: Run pinned OSS Gitleaks v8.30.1 (HEAD working tree + PR/push commit range)
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -94,7 +109,7 @@ jobs:
           CURRENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz -o /tmp/gitleaks.tar.gz
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o /tmp/gitleaks.tar.gz
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           chmod +x /tmp/gitleaks
 
@@ -177,6 +192,7 @@ jobs:
         if: github.event.repository.visibility == 'public'
         uses: aquasecurity/trivy-action@v0.36.0
         with:
+          version: 'v0.77.0'
           scan-type: fs
           scan-ref: .
           skip-dirs: .devsecops-templates
@@ -195,6 +211,7 @@ jobs:
       - name: Trivy filesystem CVE scan (blocking)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
+          version: 'v0.77.0'
           scan-type: fs
           scan-ref: .
           skip-dirs: .devsecops-templates
@@ -283,6 +300,10 @@ jobs:
 
       - name: Gate 2 — Verify release PR evidence on tst
         if: ${{ github.base_ref == 'tst' }}
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
         run: |
           if [ -f "scripts/jira_dev_gate.php" ]; then
             php scripts/jira_dev_gate.php verify-release-pr

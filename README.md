@@ -8,7 +8,7 @@ Centralized, **public, zero-secret** reusable GitHub Actions workflows for ACTS 
 
 ### CI Security & Quality Gates (`reusable-ci-security.yml`)
 
-Runs least-privilege (`contents: read`, `security-events: write`) DevSecOps gates on every PR: tracked-`.env` blocker, pinned OSS Gitleaks `v8.21.2`, Semgrep SAST (`p/owasp-top-ten`), stack SCA (`composer audit` / `npm audit` / `pip-audit` / `flutter analyze`), Trivy fs (`CRITICAL,HIGH`), Checkov IaC/GitHub Actions scan, PHP/JS-ESM/Python syntax linting, `.agents/skills/*/SKILL.md` frontmatter validation, DB-free `.github/ci-test-manifest.txt` unit tests (`DB_PORT=65530`), Gate-2 `tst` PR verification (`scripts/jira_dev_gate.php`), and optional SQL Safety Lint + ephemeral MySQL 8.0 double-migrate idempotency checks (Single-Owner DB repos only).
+Runs least-privilege (`contents: read`, `security-events: write`) DevSecOps gates on every PR: tracked-`.env` blocker, pinned OSS Gitleaks `v8.30.1`, Semgrep SAST (`p/owasp-top-ten`), stack SCA (`composer audit` / `npm audit` / `pip-audit` / `flutter analyze`), Trivy fs (`CRITICAL,HIGH`), Checkov IaC/GitHub Actions scan, PHP/JS-ESM/Python syntax linting, `.agents/skills/*/SKILL.md` frontmatter validation, DB-free `.github/ci-test-manifest.txt` unit tests (`DB_PORT=65530`), Gate-2 `tst` PR verification (`scripts/jira_dev_gate.php`), and optional SQL Safety Lint + ephemeral MySQL 8.0 double-migrate idempotency checks (Single-Owner DB repos only).
 
 ```yaml
 permissions:
@@ -106,6 +106,7 @@ jobs:
 - `scripts/jira_dev_gate.php` — centralized Jira delivery gate runner (`verify-release-pr`, `audit-sprint`, `start`, `plan`, `phase`, `verify-phases`, `sanitize`, `attach-proof`, `end-gate`, `--self-test`).
 - `templates/scripts/jira_dev_gate.php` — thin forwarding stub synced into portal repos (resolves `ACTS_DEVSECOPS_TEMPLATES_DIR`, `.devsecops-templates/`, sibling checkout, or cached `@v1` raw GitHub fetch).
 - `templates/githooks/pre-commit` — LF-safe Gate-1 receipt guard for `feature/SCRUM-###-*` branches (requires `.git/acts-gate/SCRUM-###.started`; `ACTS_SKIP_JIRA=1` bypass for `[SKIP-JIRA]` chores).
+- `templates/migrate.php` — zero-dependency idempotent PDO migration runner for **Single-Owner DB repos only** (`employee`, `library`; `schema_migrations` with SHA-256 drift detection, multi-entry `.baseline-cutoff`, `--status`, `--mark-baseline`, `--dry-run`, `--self-test`).
 - `scripts/sync_repo_standards.php` — dynamically and idempotently syncs `AGENTS.md`, `CONSTRAINTS.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.githooks/*` (LF, `chmod 0755`), `.agents/**` (preserving portal-local rules), and the thin `scripts/jira_dev_gate.php` stub (`php scripts/sync_repo_standards.php <repo_path> [--check]`).
 - `templates/caller-pipeline.yml` — thin `.github/workflows/pipeline.yml` caller wiring CI security, VPS deploy, and Jira sync on `@v1`.
 - `templates/rollback.sh` — Hostinger KVM 8 code + optional DB rollback script using `chmod 600` `--defaults-extra-file`.
