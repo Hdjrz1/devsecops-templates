@@ -40,11 +40,34 @@ Standardized Module-1 delivery workflow for all ACTS Colleges repositories (`Hdj
 
 ## Phase 2 — Pre-Code 4-Phase Plan (`[GATE-PLAN]`)
 
-_Pending `SCRUM-761`._
+1. Confirm Gate 1 succeeded (`.git/acts-gate/SCRUM-###.started` exists) and **`0` commits** exist ahead of `origin/dev` on `feature/SCRUM-###-*`.
+2. Draft the plan using exactly one archetype:
+   - **Archetype A (Full-Stack UI Story):**
+     - `P1` — UI/Bootstrap States (Empty / Loading / Validation / Error, zero persisted mock data)
+     - `P2` — API / CSRF / 3-Campus RBAC (`Main`, `Annex A`, `Annex B`)
+     - `P3` — Core PHP / PDO / MySQL Migration (`employee` / `library` only) & `transaction_id` Audit
+     - `P4` — Runtime Verification & Proof
+   - **Archetype B (Backend / DB / DevOps Story):**
+     - `P1` — Contract & Dry-Run Guard
+     - `P2` — Core Implementation / Migration
+     - `P3` — Security / Idempotency / Rollback
+     - `P4` — Automated Self-Check & Proof
+3. Attach `SCRUM-###-plan.md` and post `[GATE-PLAN | YYYY-MM-DD HH:mm +08:00]`:
+   ```bash
+   php scripts/jira_dev_gate.php plan SCRUM-### --file=<plan.md> --archetype=<A|B>
+   ```
+   Zero local `file:///` links permitted.
 
 ## Phase 3 — Incremental Execution & Live Phase Updates (`[GATE-P1..P3]`)
 
-_Pending `SCRUM-761`._
+1. Complete one slice at a time (`P1`, then `P2`, then `P3`).
+2. Run local layer verification (`php -l`, `node --check`, `python3 -m py_compile`, or focused test).
+3. Create an atomic commit matching `SCRUM-### [P<n>]: <summary>`.
+4. **Immediately** post the 5-column Jira ADF progress table (`Phase Window & Elapsed Mins | Commit SHA & Modified Files | Key Decisions | Verification Command & Output | Plan Deviations`, zero `file:///` links):
+   ```bash
+   php scripts/jira_dev_gate.php phase SCRUM-### --phase=P<1|2|3> --verify-cmd="<cmd>" --verify-out="<out>"
+   ```
+5. **Anti-Batching Enforcement (`ANTI_BATCH_VIOLATION`):** Never batch-post `[GATE-P1..P3]` at story end. `verify-phases` (and `end-gate`) reject missing, out-of-order, `<60s`-spaced phase comments, or missing atomic `[P1..P3]` commits.
 
 ## Phase 4 — Sanitized Proof-of-Work Artifact Capture
 
