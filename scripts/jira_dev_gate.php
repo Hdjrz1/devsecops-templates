@@ -13,6 +13,8 @@ declare(strict_types=1);
  *   php scripts/jira_dev_gate.php phase <SCRUM-###> --phase=P<1|2|3> [--decisions=...] [--verify-cmd=...] [--verify-out=...] [--deviations=...] [--repo=<path>] [--dry-run]
  *   php scripts/jira_dev_gate.php verify-phases <SCRUM-###> [--repo=<path>]
  *   php scripts/jira_dev_gate.php sanitize <path> [<path2> ...]
+ *   php scripts/jira_dev_gate.php attach-proof <SCRUM-###> --dir=<path> [--mode=auto|ui|backend|fullstack] [--summary=<md>] [--dry-run]
+ *   php scripts/jira_dev_gate.php end-gate <SCRUM-###> [--repo=<path>] [--dry-run]
  *   php scripts/jira_dev_gate.php --self-test
  */
 
@@ -1748,6 +1750,544 @@ function gate_cmd_sanitize(array $parsed): int
     return 0;
 }
 
+// --- Phase 4-5: attach-proof & Hard end-gate (SCRUM-762) ---
+
+/**
+ * Validates proof artifact coverage (UI desktop+mobile populated/error PNGs, backend _proof.txt)
+ * and runs the pre-upload secret & PII sanitizer before any Jira upload.
+ *
+ * @return array{ok: bool, mode: string, artifacts: list<string>, ui_files: list<string>, backend_files: list<string>, sanitize_failed: bool, violations: list<array{file: string, line: int, rule: string}>, errors: list<string>}
+ */
+function gate_collect_and_validate_proof(string $issueKey, string $dir, string $mode = 'auto', ?string $summaryFile = null): array
+{
+    $key = gate_validate_scrum_key($issueKey);
+    $modeNorm = strtolower(trim($mode));
+    if ($key === null) {
+        return ['ok' => false, 'mode' => $modeNorm, 'artifacts' => [], 'ui_files' => [], 'backend_files' => [], 'sanitize_failed' => false, 'violations' => [], 'errors' => ["Invalid Jira key: {$issueKey}"]];
+    }
+    if (!in_array($modeNorm, ['auto', 'ui', 'backend', 'fullstack'], true)) {
+        return ['ok' => false, 'mode' => $modeNorm, 'artifacts' => [], 'ui_files' => [], 'backend_files' => [], 'sanitize_failed' => false, 'violations' => [], 'errors' => ["Invalid mode '{$mode}' (expected auto|ui|backend|fullstack)."]];
+    }
+    if (!is_dir($dir)) {
+        return ['ok' => false, 'mode' => $modeNorm, 'artifacts' => [], 'ui_files' => [], 'backend_files' => [], 'sanitize_failed' => false, 'violations' => [], 'errors' => ["Artifacts directory not found: {$dir}"]];
+    }
+    if ($summaryFile !== null && $summaryFile !== '' && !is_file($summaryFile)) {
+        return ['ok' => false, 'mode' => $modeNorm, 'artifacts' => [], 'ui_files' => [], 'backend_files' => [], 'sanitize_failed' => false, 'violations' => [], 'errors' => ["Summary file not found: {$summaryFile}"]];
+    }
+
+    $uiFiles = [];
+    $backendFiles = [];
+    $uiPattern = '/^' . preg_quote($key, '/') . '_AC(\d+)_([A-Za-z0-9_-]+)\.png$/i';
+    $bePattern = '/^' . preg_quote($key, '/') . '_AC(\d+)_proof\.txt$/i';
+
+    $it = new RecursiveIteratorIterator(
+        new RecursiveCallbackFilterIterator(
+            new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS),
+            static fn(SplFileInfo $f): bool => !($f->isDir() && $f->getFilename() === '.git')
+        )
+    );
+    /** @var SplFileInfo $info */
+    foreach ($it as $info) {
+        if (!$info->isFile()) {
+            continue;
+        }
+        $name = $info->getFilename();
+        if (preg_match($uiPattern, $name) === 1) {
+            $uiFiles[] = $info->getPathname();
+        } elseif (preg_match($bePattern, $name) === 1) {
+            $backendFiles[] = $info->getPathname();
+        }
+    }
+    sort($uiFiles, SORT_STRING);
+    sort($backendFiles, SORT_STRING);
+
+    $effectiveMode = $modeNorm;
+    if ($effectiveMode === 'auto') {
+        if ($uiFiles !== [] && $backendFiles !== []) {
+            $effectiveMode = 'fullstack';
+        } elseif ($uiFiles !== []) {
+            $effectiveMode = 'ui';
+        } elseif ($backendFiles !== []) {
+            $effectiveMode = 'backend';
+        }
+    }
+
+    $errors = [];
+    if ($effectiveMode === 'auto') {
+        $errors[] = "No matching proof artifacts found in {$dir} (expected {$key}_AC<n>_<state>.png and/or {$key}_AC<n>_proof.txt).";
+    }
+    if (in_array($effectiveMode, ['ui', 'fullstack'], true)) {
+        if ($uiFiles === []) {
+            $errors[] = "UI proof required but no {$key}_AC<n>_<state>.png screenshots found.";
+        } else {
+            $names = array_map(static fn(string $p): string => strtolower(basename($p)), $uiFiles);
+            $hasDesktop = false;
+            $hasMobile = false;
+            $hasPopulated = false;
+            $hasError = false;
+            foreach ($names as $n) {
+                if (str_contains($n, 'desktop')) {
+                    $hasDesktop = true;
+                }
+                if (str_contains($n, 'mobile')) {
+                    $hasMobile = true;
+                }
+                if (preg_match('/(populated|filled|success|loaded)/', $n) === 1) {
+                    $hasPopulated = true;
+                }
+                if (preg_match('/(error|validation|invalid|fail)/', $n) === 1) {
+                    $hasError = true;
+                }
+            }
+            if (!$hasDesktop) {
+                $errors[] = "Missing desktop viewport screenshot (filename token 'desktop').";
+            }
+            if (!$hasMobile) {
+                $errors[] = "Missing mobile viewport screenshot (filename token 'mobile').";
+            }
+            if (!$hasPopulated) {
+                $errors[] = "Missing populated/success state screenshot (filename token 'populated'|'filled'|'success'|'loaded').";
+            }
+            if (!$hasError) {
+                $errors[] = "Missing validation/error state screenshot (filename token 'error'|'validation'|'invalid'|'fail').";
+            }
+        }
+    }
+    if (in_array($effectiveMode, ['backend', 'fullstack'], true) && $backendFiles === []) {
+        $errors[] = "Backend proof required but no {$key}_AC<n>_proof.txt log found.";
+    }
+
+    $scanPaths = [$dir];
+    if ($summaryFile !== null && $summaryFile !== '') {
+        $scanPaths[] = $summaryFile;
+    }
+    $san = gate_sanitize_paths($scanPaths);
+    $violations = $san['violations'];
+    $sanitizeFailed = $violations !== [];
+    if ($san['errors'] !== []) {
+        $errors = array_merge($errors, $san['errors']);
+    }
+
+    $artifacts = array_merge($uiFiles, $backendFiles);
+    return [
+        'ok' => $errors === [] && !$sanitizeFailed,
+        'mode' => $effectiveMode,
+        'artifacts' => $artifacts,
+        'ui_files' => $uiFiles,
+        'backend_files' => $backendFiles,
+        'sanitize_failed' => $sanitizeFailed,
+        'violations' => $violations,
+        'errors' => $errors,
+    ];
+}
+
+/**
+ * @param array{positional: list<string>, options: array<string, string|true>} $parsed
+ */
+function gate_cmd_attach_proof(array $parsed): int
+{
+    $key = gate_validate_scrum_key((string) ($parsed['positional'][0] ?? ''));
+    $dir = trim((string) (is_string($parsed['options']['dir'] ?? null) ? $parsed['options']['dir'] : ''));
+    $mode = trim((string) (is_string($parsed['options']['mode'] ?? null) ? $parsed['options']['mode'] : 'auto'));
+    $summary = is_string($parsed['options']['summary'] ?? null) ? trim($parsed['options']['summary']) : null;
+    $dryRun = isset($parsed['options']['dry-run']);
+
+    if ($key === null || $dir === '') {
+        fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php attach-proof <SCRUM-###> --dir=<artifacts_dir> [--mode=auto|ui|backend|fullstack] [--summary=<md>] [--dry-run]\n");
+        return 1;
+    }
+
+    $res = gate_collect_and_validate_proof($key, $dir, $mode, $summary);
+    if ($res['sanitize_failed']) {
+        foreach ($res['violations'] as $v) {
+            fwrite(STDERR, "SANITIZE FAIL: {$v['file']}:{$v['line']} [{$v['rule']}]\n");
+        }
+        return 2;
+    }
+    if (!$res['ok']) {
+        foreach ($res['errors'] as $err) {
+            fwrite(STDERR, "ATTACH-PROOF FAIL: {$err}\n");
+        }
+        return 1;
+    }
+
+    $names = array_map('basename', $res['artifacts']);
+    if ($dryRun) {
+        fwrite(STDOUT, "ATTACH-PROOF DRY-RUN PASS: {$key} | mode={$res['mode']} | sanitizer=PASS | files=" . implode(', ', $names) . "\n");
+        return 0;
+    }
+
+    $cfg = gate_load_jira_config();
+    if (!$cfg['configured']) {
+        fwrite(STDERR, "ATTACH-PROOF FAIL: Missing Jira credentials (JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN).\n");
+        return 1;
+    }
+
+    foreach ($res['artifacts'] as $path) {
+        $baseName = basename($path);
+        $up = gate_upload_attachment($key, $path, $baseName, $cfg);
+        if (!$up['ok']) {
+            fwrite(STDERR, "ATTACH-PROOF FAIL: Upload failed for {$baseName} ({$up['error']}).\n");
+            return 1;
+        }
+        $id = (string) ($up['body']['id'] ?? 'unknown');
+        fwrite(STDOUT, "UPLOADED: {$baseName} (attachment id: {$id})\n");
+    }
+
+    fwrite(STDOUT, "ATTACH-PROOF PASS: {$key} uploaded " . count($res['artifacts']) . " sanitized artifact(s) (mode={$res['mode']}).\n");
+    return 0;
+}
+
+/**
+ * Extracts AC-1..AC-N from customfield_10045 (falling back to description).
+ *
+ * @return list<array{id: string, num: int, summary: string}>
+ */
+function gate_extract_acceptance_criteria(string $acText, string $descText = ''): array
+{
+    $source = trim($acText) !== '' ? $acText : $descText;
+    if ($source === '') {
+        return [];
+    }
+    $acs = [];
+    $seq = 1;
+    foreach (preg_split('/\r?\n/', $source) ?: [] as $rawLine) {
+        $line = trim($rawLine);
+        $line = (string) preg_replace('/^[-*+]\s+/', '', $line);
+        $line = (string) preg_replace('/^\d+\.\s+/', '', $line);
+        if ($line === '') {
+            continue;
+        }
+        $isExplicitAc = preg_match('/^AC[- ]?(\d+)\b[:\s—–-]*(.*)$/i', $line, $m) === 1;
+        $isGwt = preg_match('/\bgiven\b/i', $line) === 1
+            && (preg_match('/\bwhen\b/i', $line) === 1 || preg_match('/\bthen\b/i', $line) === 1);
+        if (!$isExplicitAc && !$isGwt) {
+            continue;
+        }
+        $num = $isExplicitAc ? (int) $m[1] : $seq;
+        $summary = strlen($line) > 140 ? substr($line, 0, 137) . '...' : $line;
+        $acs[] = ['id' => "AC-{$num}", 'num' => $num, 'summary' => $summary];
+        $seq++;
+    }
+    return $acs;
+}
+
+/**
+ * Maps extracted AC-1..AC-N to uploaded Jira attachment filenames.
+ *
+ * @param list<array{id: string, num: int, summary: string}> $acs
+ * @param list<array<string, mixed>> $attachments
+ * @return array{ok: bool, matrix: list<array{id: string, summary: string, files: list<string>, status: string}>, unmapped: list<string>}
+ */
+function gate_map_acs_to_attachments(string $issueKey, array $acs, array $attachments): array
+{
+    $key = strtoupper($issueKey);
+    $filenames = [];
+    foreach ($attachments as $att) {
+        if (is_array($att) && isset($att['filename']) && is_string($att['filename'])) {
+            $filenames[] = $att['filename'];
+        }
+    }
+
+    $matrix = [];
+    $unmapped = [];
+    foreach ($acs as $ac) {
+        $pat = '/^' . preg_quote($key, '/') . '_AC-?' . $ac['num'] . '_[A-Za-z0-9_.-]+\.(png|txt|log|json)$/i';
+        $matched = [];
+        foreach ($filenames as $fn) {
+            if (preg_match($pat, $fn) === 1) {
+                $matched[] = $fn;
+            }
+        }
+        $status = $matched !== [] ? 'MAPPED' : 'MISSING';
+        if ($matched === []) {
+            $unmapped[] = $ac['id'];
+        }
+        $matrix[] = ['id' => $ac['id'], 'summary' => $ac['summary'], 'files' => $matched, 'status' => $status];
+    }
+
+    return [
+        'ok' => $acs !== [] && $unmapped === [],
+        'matrix' => $matrix,
+        'unmapped' => $unmapped,
+    ];
+}
+
+/**
+ * Runs local DB-free .github/ci-test-manifest.txt tests with DB_PORT=65530 and TZ=Asia/Manila.
+ *
+ * @return array{ok: bool, ran: int, results: list<string>, note: string}
+ */
+function gate_run_ci_test_manifest(string $repoDir): array
+{
+    $manifest = rtrim($repoDir, "\\/") . '/.github/ci-test-manifest.txt';
+    if (!is_file($manifest)) {
+        return ['ok' => true, 'ran' => 0, 'results' => [], 'note' => 'SKIP: .github/ci-test-manifest.txt not found.'];
+    }
+    $lines = file($manifest, FILE_IGNORE_NEW_LINES) ?: [];
+    $ran = 0;
+    $results = [];
+    $env = getenv() ?: [];
+    $env['DB_PORT'] = '65530';
+    $env['TZ'] = 'Asia/Manila';
+
+    foreach ($lines as $rawLine) {
+        $entry = trim($rawLine);
+        if ($entry === '' || str_starts_with($entry, '#')) {
+            continue;
+        }
+        $fullPath = rtrim($repoDir, "\\/") . '/' . ltrim($entry, "\\/");
+        if (!is_file($fullPath)) {
+            return ['ok' => false, 'ran' => $ran, 'results' => array_merge($results, ["MISSING: {$entry}"]), 'note' => "Manifest test file not found: {$entry}"];
+        }
+        $lower = strtolower($entry);
+        if (str_ends_with($lower, '.php')) {
+            $cmd = [PHP_BINARY, $fullPath];
+        } elseif (preg_match('/\.test\.(js|mjs|cjs)$/', $lower) === 1) {
+            $cmd = ['node', '--test', $fullPath];
+        } elseif (preg_match('/\.(js|mjs|cjs)$/', $lower) === 1) {
+            $cmd = ['node', $fullPath];
+        } elseif (str_ends_with($lower, '.py')) {
+            $cmd = [PHP_OS_FAMILY === 'Windows' ? 'python' : 'python3', $fullPath];
+        } else {
+            return ['ok' => false, 'ran' => $ran, 'results' => array_merge($results, ["UNSUPPORTED: {$entry}"]), 'note' => "Unsupported test extension: {$entry}"];
+        }
+
+        $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $repoDir, $env);
+        if (!is_resource($proc)) {
+            return ['ok' => false, 'ran' => $ran, 'results' => array_merge($results, ["EXEC_FAIL: {$entry}"]), 'note' => "Failed to start test runner for {$entry}"];
+        }
+        fclose($pipes[0]);
+        stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        stream_get_contents($pipes[2]);
+        fclose($pipes[2]);
+        $code = proc_close($proc);
+        $ran++;
+        if ($code !== 0) {
+            $results[] = "FAIL ({$code}): {$entry}";
+            return ['ok' => false, 'ran' => $ran, 'results' => $results, 'note' => "Test failed ({$code}): {$entry}"];
+        }
+        $results[] = "PASS: {$entry}";
+    }
+
+    return ['ok' => true, 'ran' => $ran, 'results' => $results, 'note' => $ran === 0 ? 'SKIP: manifest has no active test entries.' : "PASS: {$ran} manifest test(s) passed."];
+}
+
+/**
+ * Evaluates all Phase 5 hard End-Gate checks without mutating Jira.
+ *
+ * @param array<string, mixed> $issue
+ * @param list<string> $commitSubjects
+ * @param array{ok: bool, ran: int, results: list<string>, note: string} $testResult
+ * @return array{ok: bool, errors: list<string>, start_iso: string, phase_minutes: array<string, float>, matrix: list<array{id: string, summary: string, files: list<string>, status: string}>}
+ */
+function gate_evaluate_end_gate(array $issue, array $commitSubjects, string $issueKey, array $testResult): array
+{
+    $fields = is_array($issue['fields'] ?? null) ? $issue['fields'] : [];
+    $errors = [];
+
+    $status = trim((string) ($fields['status']['name'] ?? ''));
+    if (strtolower($status) !== 'in progress') {
+        $errors[] = "Issue {$issueKey} must be 'In Progress' to transition to 'In Review' (current: '{$status}').";
+    }
+
+    $startIso = trim((string) ($fields['customfield_10050'] ?? ''));
+    if ($startIso === '' || strtotime($startIso) === false) {
+        $errors[] = "Missing or invalid customfield_10050 (Start Timestamp) on {$issueKey}.";
+    }
+
+    $comments = is_array($fields['comment']['comments'] ?? null) ? $fields['comment']['comments'] : [];
+    $ab = gate_check_anti_batching($comments, $commitSubjects, $issueKey);
+    if (!$ab['ok']) {
+        foreach ($ab['errors'] as $err) {
+            $errors[] = "{$ab['code']}: {$err}";
+        }
+    }
+
+    $acText = gate_adf_to_text($fields['customfield_10045'] ?? '');
+    $descText = gate_adf_to_text($fields['description'] ?? '');
+    $acs = gate_extract_acceptance_criteria($acText, $descText);
+    $attachments = is_array($fields['attachment'] ?? null) ? $fields['attachment'] : [];
+    $trace = gate_map_acs_to_attachments($issueKey, $acs, $attachments);
+    if ($acs === []) {
+        $errors[] = "No Given/When/Then acceptance criteria found on {$issueKey} (customfield_10045 / description).";
+    } elseif (!$trace['ok']) {
+        $errors[] = 'Unmapped AC attachment(s): ' . implode(', ', $trace['unmapped']);
+    }
+
+    if (!$testResult['ok']) {
+        $errors[] = 'CI test manifest failed: ' . $testResult['note'];
+    }
+
+    return [
+        'ok' => $errors === [],
+        'errors' => $errors,
+        'start_iso' => $startIso,
+        'phase_minutes' => $ab['phase_minutes'],
+        'matrix' => $trace['matrix'],
+    ];
+}
+
+/**
+ * @param array<string, float> $phaseMinutes
+ * @param list<array{id: string, summary: string, files: list<string>, status: string}> $matrix
+ * @param array{ok: bool, ran: int, results: list<string>, note: string} $testResult
+ * @return array<string, mixed>
+ */
+function gate_build_end_gate_adf(
+    string $issueKey,
+    string $startIso,
+    string $endIso,
+    string $stamp,
+    array $phaseMinutes,
+    array $matrix,
+    array $testResult
+): array {
+    $startTs = strtotime($startIso) ?: time();
+    $endTs = strtotime($endIso) ?: time();
+    $totalMins = round(max(0, $endTs - $startTs) / 60, 1);
+    $phaseBreakdown = sprintf(
+        'P1: %sm | P2: %sm | P3: %sm',
+        $phaseMinutes['P1'] ?? 0,
+        $phaseMinutes['P2'] ?? 0,
+        $phaseMinutes['P3'] ?? 0
+    );
+
+    $effortRows = [
+        ['Start (customfield_10050)', $startIso],
+        ['End (customfield_10051)', $endIso],
+        ['Total Elapsed (mins)', (string) $totalMins],
+        ['Phase Breakdown', $phaseBreakdown],
+        ['CI Test Manifest', $testResult['note']],
+    ];
+
+    $acRows = [];
+    foreach ($matrix as $row) {
+        $acRows[] = [$row['id'], $row['summary'], $row['files'] !== [] ? implode(', ', $row['files']) : '-', $row['status']];
+    }
+
+    return gate_adf_doc([
+        [
+            'type' => 'paragraph',
+            'content' => [
+                ['type' => 'text', 'text' => "[GATE-END | {$stamp}]", 'marks' => [['type' => 'strong']]],
+                ['type' => 'text', 'text' => " {$issueKey} — Handoff & Effort Breakdown (In Progress -> In Review)"],
+            ],
+        ],
+        gate_adf_table(['Metric', 'Value'], $effortRows),
+        gate_adf_table(['AC ID', 'Requirement Summary', 'Jira Attachment(s)', 'Status'], $acRows),
+    ]);
+}
+
+/**
+ * @param array{positional: list<string>, options: array<string, string|true>} $parsed
+ */
+function gate_cmd_end_gate(array $parsed): int
+{
+    $key = gate_validate_scrum_key((string) ($parsed['positional'][0] ?? ''));
+    $repoDir = trim((string) (is_string($parsed['options']['repo'] ?? null) ? $parsed['options']['repo'] : (getcwd() ?: '.')));
+    $dryRun = isset($parsed['options']['dry-run']);
+
+    if ($key === null) {
+        fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php end-gate <SCRUM-###> [--repo=<path>] [--dry-run]\n");
+        return 1;
+    }
+
+    $cfg = gate_load_jira_config();
+    if (!$cfg['configured']) {
+        fwrite(STDERR, "END-GATE FAIL: Missing Jira credentials (JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN).\n");
+        return 1;
+    }
+
+    $issueUrl = "{$cfg['JIRA_BASE_URL']}/rest/api/3/issue/" . rawurlencode($key);
+    $issueRes = gate_http_request('GET', "{$issueUrl}?fields=status,summary,description,customfield_10045,customfield_10050,customfield_10051,attachment,comment", $cfg);
+    if (!$issueRes['ok'] || !is_array($issueRes['body'])) {
+        fwrite(STDERR, "END-GATE FAIL: Could not fetch {$key} ({$issueRes['error']}).\n");
+        return 1;
+    }
+
+    $subjects = [];
+    if (is_dir($repoDir . '/.git')) {
+        $log = gate_exec_git($repoDir, ['log', 'origin/dev..HEAD', '--pretty=format:%s']);
+        if ($log['code'] === 0) {
+            $subjects = array_values(array_filter(preg_split('/\r?\n/', $log['stdout']) ?: [], static fn(string $s): bool => trim($s) !== ''));
+        }
+    }
+
+    $testResult = gate_run_ci_test_manifest($repoDir);
+    $eval = gate_evaluate_end_gate($issueRes['body'], $subjects, $key, $testResult);
+    if (!$eval['ok']) {
+        foreach ($eval['errors'] as $err) {
+            fwrite(STDERR, "END-GATE FAIL: {$err}\n");
+        }
+        return 1;
+    }
+
+    $endIso = gate_format_manila_iso();
+    $stamp = date('Y-m-d H:i +08:00');
+    $adf = gate_build_end_gate_adf($key, $eval['start_iso'], $endIso, $stamp, $eval['phase_minutes'], $eval['matrix'], $testResult);
+    $adfText = gate_adf_to_text($adf);
+
+    if (gate_has_local_file_uri($adfText)) {
+        fwrite(STDERR, "END-GATE FAIL: Generated handoff comment contains forbidden local file:/// link.\n");
+        return 1;
+    }
+    $leaks = gate_scan_text_for_leaks($adfText, 'end-gate-comment');
+    if ($leaks !== []) {
+        foreach ($leaks as $v) {
+            fwrite(STDERR, "SANITIZE FAIL: {$v['file']}:{$v['line']} [{$v['rule']}]\n");
+        }
+        return 2;
+    }
+
+    if ($dryRun) {
+        fwrite(STDOUT, "END-GATE DRY-RUN PASS: {$key} | customfield_10051={$endIso} | transition=31 (In Review) | ACs=" . count($eval['matrix']) . "\n");
+        fwrite(STDOUT, $adfText);
+        return 0;
+    }
+
+    // 1. Write customfield_10051 (Asia/Manila +0800)
+    $putRes = gate_http_request('PUT', $issueUrl, $cfg, ['fields' => ['customfield_10051' => $endIso]]);
+    if (!$putRes['ok']) {
+        fwrite(STDERR, "END-GATE FAIL: Failed to set customfield_10051 on {$key} ({$putRes['error']}).\n");
+        return 1;
+    }
+
+    // 2. Transition In Progress -> In Review (transition ID 31)
+    $trList = gate_http_request('GET', "{$issueUrl}/transitions", $cfg);
+    if (!$trList['ok'] || !is_array($trList['body']['transitions'] ?? null)) {
+        fwrite(STDERR, "END-GATE FAIL: Could not fetch transitions for {$key} ({$trList['error']}).\n");
+        return 1;
+    }
+    $has31 = false;
+    foreach ($trList['body']['transitions'] as $t) {
+        if (is_array($t) && (string) ($t['id'] ?? '') === '31') {
+            $has31 = true;
+            break;
+        }
+    }
+    if (!$has31) {
+        fwrite(STDERR, "END-GATE FAIL: Transition ID 31 (In Review) not available on {$key}.\n");
+        return 1;
+    }
+    $postTr = gate_http_request('POST', "{$issueUrl}/transitions", $cfg, ['transition' => ['id' => '31']]);
+    if (!$postTr['ok']) {
+        fwrite(STDERR, "END-GATE FAIL: Failed to transition {$key} to In Review ({$postTr['error']}).\n");
+        return 1;
+    }
+
+    // 3. Post Handoff & Effort Breakdown ADF Comment
+    $postCm = gate_http_request('POST', "{$issueUrl}/comment", $cfg, ['body' => $adf]);
+    if (!$postCm['ok']) {
+        fwrite(STDERR, "END-GATE FAIL: Failed to post [GATE-END] comment ({$postCm['error']}).\n");
+        return 1;
+    }
+
+    fwrite(STDOUT, "END-GATE PASS: {$key} transitioned to In Review (31) | customfield_10051={$endIso} | ACs=" . count($eval['matrix']) . "\n");
+    return 0;
+}
+
 // --- Self-Test ---
 
 function gate_assert(bool $cond, string $label): void
@@ -1977,6 +2517,8 @@ MD;
         '{"student_id": "QA-2026-001", "full_name": "QA-Test Student"}',
     ]);
     gate_assert(gate_scan_text_for_leaks($cleanSample, 'clean.log') === [], 'sanitizer passes redacted secrets and QA-* synthetic PII');
+    $bomFindings = gate_scan_text_for_leaks("\xEF\xBB\xBFDB_PASS=bomSecret123", 'bom.env');
+    gate_assert(count($bomFindings) === 1 && $bomFindings[0]['rule'] === 'ENV_SECRET_KEY', 'sanitizer strips UTF-8 BOM before scanning line 1');
 
     $tmpSan = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'acts_sanitize_test_' . bin2hex(random_bytes(4));
     mkdir($tmpSan, 0755, true);
@@ -1991,7 +2533,64 @@ MD;
         @rmdir($tmpSan);
     }
 
-    fwrite(STDOUT, "PASS: jira_dev_gate.php self-test passed (verify-release-pr + audit-sprint + start + plan/phase/anti-batching + sanitize).\n");
+    // 9. Phase 4-5 attach-proof & hard end-gate (SCRUM-762)
+    $tmpProof = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'acts_proof_test_' . bin2hex(random_bytes(4));
+    mkdir($tmpProof, 0755, true);
+    try {
+        file_put_contents($tmpProof . '/SCRUM-762_AC1_desktop_populated.png', "\x89PNG\r\n\x1a\n\0\0");
+        $uiMissing = gate_collect_and_validate_proof('SCRUM-762', $tmpProof, 'ui');
+        gate_assert(!$uiMissing['ok'] && !$uiMissing['sanitize_failed'], 'attach-proof rejects UI proof missing mobile/error screenshot');
+
+        file_put_contents($tmpProof . '/SCRUM-762_AC1_mobile_error.png', "\x89PNG\r\n\x1a\n\0\0");
+        $uiOk = gate_collect_and_validate_proof('SCRUM-762', $tmpProof, 'ui');
+        gate_assert($uiOk['ok'] && count($uiOk['ui_files']) === 2, 'attach-proof accepts desktop+mobile populated+error UI screenshots');
+
+        file_put_contents($tmpProof . '/SCRUM-762_AC2_proof.txt', "HTTP 200\ntransaction_id=TXN-20261231-QA1\n");
+        $fsOk = gate_collect_and_validate_proof('SCRUM-762', $tmpProof, 'auto');
+        gate_assert($fsOk['ok'] && $fsOk['mode'] === 'fullstack', 'attach-proof auto-detects fullstack mode');
+
+        file_put_contents($tmpProof . '/SCRUM-762_AC2_proof.txt', "JIRA_API_TOKEN=ATATT3xSecretLeakTest999\n");
+        $leakAbort = gate_collect_and_validate_proof('SCRUM-762', $tmpProof, 'backend');
+        gate_assert(!$leakAbort['ok'] && $leakAbort['sanitize_failed'], 'attach-proof aborts on secret leak before upload');
+    } finally {
+        @unlink($tmpProof . '/SCRUM-762_AC1_desktop_populated.png');
+        @unlink($tmpProof . '/SCRUM-762_AC1_mobile_error.png');
+        @unlink($tmpProof . '/SCRUM-762_AC2_proof.txt');
+        @rmdir($tmpProof);
+    }
+
+    $acTextSample = "- Given UI changes, When captured, Then screenshots attach.\n- Given backend changes, When verified, Then proof log attaches.";
+    $extractedAcs = gate_extract_acceptance_criteria($acTextSample);
+    gate_assert(count($extractedAcs) === 2 && $extractedAcs[0]['id'] === 'AC-1' && $extractedAcs[1]['id'] === 'AC-2', 'extracts sequential GWT ACs');
+
+    $validIssue = [
+        'fields' => [
+            'status' => ['name' => 'In Progress'],
+            'customfield_10050' => '2026-12-31T09:00:00.000+0800',
+            'customfield_10045' => $acTextSample,
+            'attachment' => [
+                ['filename' => 'SCRUM-762_AC1_desktop_populated.png'],
+                ['filename' => 'SCRUM-762_AC2_proof.txt'],
+            ],
+            'comment' => ['comments' => $okComments],
+        ],
+    ];
+    $passTest = ['ok' => true, 'ran' => 1, 'results' => ['PASS: tests/check.php'], 'note' => 'PASS: 1 manifest test(s) passed.'];
+    $egOk = gate_evaluate_end_gate($validIssue, ['SCRUM-762 [P1]: a', 'SCRUM-762 [P2]: b', 'SCRUM-762 [P3]: c'], 'SCRUM-762', $passTest);
+    gate_assert($egOk['ok'] && count($egOk['matrix']) === 2, 'end-gate passes when all prerequisites are satisfied');
+
+    $egAdf = gate_build_end_gate_adf('SCRUM-762', $egOk['start_iso'], '2026-12-31T12:00:00.000+0800', '2026-12-31 12:00 +08:00', $egOk['phase_minutes'], $egOk['matrix'], $passTest);
+    $egText = gate_adf_to_text($egAdf);
+    gate_assert(str_contains($egText, '[GATE-END | 2026-12-31 12:00 +08:00]') && !gate_has_local_file_uri($egText) && gate_scan_text_for_leaks($egText) === [], 'end-gate ADF passes hygiene & zero-leak scan');
+
+    $badIssue = $validIssue;
+    $badIssue['fields']['customfield_10050'] = '';
+    $badIssue['fields']['attachment'] = [['filename' => 'SCRUM-762_AC1_desktop_populated.png']];
+    $badIssue['fields']['comment']['comments'] = $batchedComments;
+    $egBad = gate_evaluate_end_gate($badIssue, ['SCRUM-762 [P1]: a', 'SCRUM-762 [P2]: b', 'SCRUM-762 [P3]: c'], 'SCRUM-762', ['ok' => false, 'ran' => 1, 'results' => [], 'note' => 'boom']);
+    gate_assert(!$egBad['ok'] && count($egBad['errors']) >= 4, 'end-gate rejects missing start timestamp, batching, unmapped AC-2, and failed tests');
+
+    fwrite(STDOUT, "PASS: jira_dev_gate.php self-test passed (verify-release-pr + audit-sprint + start + plan/phase/anti-batching + sanitize + attach-proof/end-gate).\n");
     return 0;
 }
 
@@ -2032,7 +2631,13 @@ if (PHP_SAPI === 'cli' && (defined('ACTS_JIRA_GATE_FORWARDED') || realpath($_SER
     if ($cmd === 'sanitize') {
         exit(gate_cmd_sanitize($parsed));
     }
+    if ($cmd === 'attach-proof') {
+        exit(gate_cmd_attach_proof($parsed));
+    }
+    if ($cmd === 'end-gate') {
+        exit(gate_cmd_end_gate($parsed));
+    }
 
-    fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php <verify-release-pr|audit-sprint|start|plan|phase|verify-phases|sanitize|--self-test>\n");
+    fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php <verify-release-pr|audit-sprint|start|plan|phase|verify-phases|sanitize|attach-proof|end-gate|--self-test>\n");
     exit(1);
 }
