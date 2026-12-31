@@ -64,7 +64,9 @@ jobs:
           php -l scripts/jira_dev_gate.php
           php -l scripts/build_sprint_manifest.php
           php -l scripts/sync_repo_standards.php
+          php -l scripts/preflight_tst_smoke.php
           php -l templates/scripts/jira_dev_gate.php
+          php -l templates/api/health_probe_ext.php
           php -l templates/migrate.php
           php scripts/sql_safety_lint.php --self-test
           php scripts/validate_skills.php --self-test
@@ -73,7 +75,9 @@ jobs:
           php scripts/jira_dev_gate.php --self-test
           php scripts/build_sprint_manifest.php --self-test
           php scripts/sync_repo_standards.php --self-test
+          php scripts/preflight_tst_smoke.php --self-test
           php templates/scripts/jira_dev_gate.php --self-test
+          php templates/api/health_probe_ext.php --self-test
           php templates/migrate.php --self-test
 
   ci-security:
