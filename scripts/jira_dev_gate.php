@@ -407,11 +407,84 @@ function extract_scrum_keys(string $text): array
 }
 
 /**
- * @return array{ok: bool, keys: list<string>, errors: list<string>}
+ * @param list<string> $prKeys
  */
-function evaluate_release_pr(string $prTitle, string $prBody, string $commitMessages = ''): array
+function gate_is_legacy_cutover_eligible(string $key, array $prKeys, string $prBody): bool
+{
+    if (!preg_match('/^SCRUM-(\d+)$/', strtoupper($key), $m)) {
+        return false;
+    }
+    $num = (int) $m[1];
+    // Strictly Sprint 1-2 (<664) and Sprint 3 Bootstrap Cohort #1-#12 (SCRUM-664..SCRUM-762) during SCRUM-433.
+    if ($num > 762) {
+        return false;
+    }
+    $hasAttestation = preg_match('/legacy_cutover_cohort/i', $prBody) === 1;
+    $hasCutoverKey = in_array('SCRUM-433', $prKeys, true);
+    return $hasAttestation && ($hasCutoverKey || str_contains(strtolower($prBody), 'scrum-433'));
+}
+
+/**
+ * @param array<string, mixed> $issue
+ * @param list<string> $commitSubjects
+ * @return list<string>
+ */
+function gate_evaluate_ticket_release_evidence(string $key, array $issue, array $commitSubjects): array
+{
+    $fields = is_array($issue['fields'] ?? null) ? $issue['fields'] : [];
+    $errors = [];
+
+    $status = trim((string) ($fields['status']['name'] ?? ''));
+    if (!in_array(strtolower($status), ['in review', 'uat test'], true)) {
+        $errors[] = "{$key}: status is '{$status}' (expected In Review or UAT Test).";
+    }
+
+    $startIso = trim((string) ($fields['customfield_10050'] ?? ''));
+    if ($startIso === '' || strtotime($startIso) === false) {
+        $errors[] = "{$key}: missing or invalid customfield_10050 (Start Timestamp).";
+    }
+
+    $endIso = trim((string) ($fields['customfield_10051'] ?? ''));
+    if ($endIso === '' || strtotime($endIso) === false) {
+        $errors[] = "{$key}: missing or invalid customfield_10051 (End Timestamp).";
+    }
+
+    $comments = is_array($fields['comment']['comments'] ?? null) ? $fields['comment']['comments'] : [];
+    $ab = gate_check_anti_batching($comments, $commitSubjects, $key);
+    if (!$ab['ok']) {
+        foreach ($ab['errors'] as $err) {
+            $errors[] = "{$key}: {$ab['code']} - {$err}";
+        }
+    }
+
+    $hasP4OrEndGate = false;
+    foreach ($comments as $c) {
+        $txt = gate_adf_to_text($c['body'] ?? '');
+        if (preg_match('/\[(END-GATE|GATE-P4)\b/i', $txt) === 1) {
+            $hasP4OrEndGate = true;
+            break;
+        }
+    }
+    if (!$hasP4OrEndGate) {
+        $errors[] = "{$key}: missing [END-GATE] / P4 comment.";
+    }
+
+    $attachments = is_array($fields['attachment'] ?? null) ? $fields['attachment'] : [];
+    if (count($attachments) === 0) {
+        $errors[] = "{$key}: missing proof-of-work attachments.";
+    }
+
+    return $errors;
+}
+
+/**
+ * @param callable(string): array{ok: bool, issue: ?array<string, mixed>, error: string}|null $issueFetcher
+ * @return array{ok: bool, keys: list<string>, errors: list<string>, legacy_exempt: list<string>}
+ */
+function evaluate_release_pr(string $prTitle, string $prBody, string $commitMessages = '', ?callable $issueFetcher = null): array
 {
     $errors = [];
+    $legacyExempt = [];
     $keys = extract_scrum_keys($prTitle . "\n" . $prBody . "\n" . $commitMessages);
     if (count($keys) === 0) {
         $errors[] = 'Missing Jira ticket key (expected SCRUM-### in PR title, body, or commit history).';
@@ -419,10 +492,33 @@ function evaluate_release_pr(string $prTitle, string $prBody, string $commitMess
     if (trim($prBody) !== '' && !preg_match('/-\s*\[[xX]\]\s+\S+/', $prBody)) {
         $errors[] = 'PR body has no checked End-Gate proof item (- [x] ...). Complete the PR checklist before targeting tst.';
     }
+
+    if ($issueFetcher !== null && $keys !== []) {
+        $commitSubjects = array_values(array_filter(array_map('trim', preg_split('/\R/', $commitMessages) ?: [])));
+        foreach ($keys as $key) {
+            $fetched = $issueFetcher($key);
+            if (!($fetched['ok'] ?? false) || !is_array($fetched['issue'] ?? null)) {
+                $errors[] = "{$key}: failed to fetch Jira evidence (" . ($fetched['error'] ?? 'unknown error') . ').';
+                continue;
+            }
+            $ticketErrors = gate_evaluate_ticket_release_evidence($key, $fetched['issue'], $commitSubjects);
+            if ($ticketErrors !== []) {
+                if (gate_is_legacy_cutover_eligible($key, $keys, $prBody)) {
+                    $legacyExempt[] = $key;
+                } else {
+                    foreach ($ticketErrors as $err) {
+                        $errors[] = $err;
+                    }
+                }
+            }
+        }
+    }
+
     return [
         'ok' => count($errors) === 0,
         'keys' => $keys,
         'errors' => $errors,
+        'legacy_exempt' => $legacyExempt,
     ];
 }
 
@@ -450,7 +546,10 @@ function read_github_pr_context(): array
     $commits = (string) (getenv('COMMIT_MESSAGES') ?: '');
     $cwd = getcwd() ?: '.';
     if ($commits === '' && is_dir($cwd . '/.git')) {
-        $git = gate_exec_git($cwd, ['log', '-n', '20', '--pretty=format:%s']);
+        $git = gate_exec_git($cwd, ['log', 'origin/tst..HEAD', '--pretty=format:%s']);
+        if ($git['code'] !== 0) {
+            $git = gate_exec_git($cwd, ['log', '-n', '20', '--pretty=format:%s']);
+        }
         if ($git['code'] === 0) {
             $commits = $git['stdout'];
         }
@@ -2310,6 +2409,49 @@ function run_self_test(): int
     $r4 = evaluate_release_pr('Release batch', '', 'SCRUM-667 [P3]: onboard dev');
     gate_assert($r4['ok'] && $r4['keys'] === ['SCRUM-667'], 'verify-release-pr accepts commit-backed key');
 
+    // 1b. Gate-2 Jira evidence & legacy_cutover_cohort checks (SCRUM-763)
+    $validReleaseIssue = [
+        'fields' => [
+            'status' => ['name' => 'In Review'],
+            'customfield_10050' => '2026-12-31T18:00:00.000+0800',
+            'customfield_10051' => '2026-12-31T18:10:00.000+0800',
+            'attachment' => [['filename' => 'SCRUM-763_AC1_proof.png']],
+            'comment' => [
+                'comments' => [
+                    ['created' => '2026-12-31T18:01:00.000+0800', 'body' => '[GATE-PLAN | 2026-12-31 18:01 +08:00]'],
+                    ['created' => '2026-12-31T18:02:00.000+0800', 'body' => '[GATE-P1 | 2026-12-31 18:02 +08:00]'],
+                    ['created' => '2026-12-31T18:04:00.000+0800', 'body' => '[GATE-P2 | 2026-12-31 18:04 +08:00]'],
+                    ['created' => '2026-12-31T18:06:00.000+0800', 'body' => '[GATE-P3 | 2026-12-31 18:06 +08:00]'],
+                    ['created' => '2026-12-31T18:10:00.000+0800', 'body' => '[END-GATE | 2026-12-31 18:10 +08:00]'],
+                ],
+            ],
+        ],
+    ];
+    $g2Ok = evaluate_release_pr(
+        'SCRUM-763: Release to tst',
+        "- [x] End gate verified\n",
+        "SCRUM-763 [P1]: a\nSCRUM-763 [P2]: b\nSCRUM-763 [P3]: c",
+        fn (string $k): array => ['ok' => true, 'issue' => $validReleaseIssue, 'error' => '']
+    );
+    gate_assert($g2Ok['ok'], 'Gate-2 passes when story has In Review, timestamps, sequential P1..P4, and attachment');
+
+    $missingEvidenceIssue = ['fields' => ['status' => ['name' => 'In Progress'], 'customfield_10050' => '', 'customfield_10051' => '', 'attachment' => [], 'comment' => ['comments' => []]]];
+    $g2Fail763 = evaluate_release_pr(
+        'SCRUM-763: Release with legacy_cutover_cohort',
+        "- [x] Checked\nlegacy_cutover_cohort: SCRUM-433\n",
+        '',
+        fn (string $k): array => ['ok' => true, 'issue' => $missingEvidenceIssue, 'error' => '']
+    );
+    gate_assert(!$g2Fail763['ok'], 'Gate-2 blocks #13+ story (SCRUM-763) even with legacy_cutover_cohort');
+
+    $g2LegacyOk = evaluate_release_pr(
+        'SCRUM-433: Cutover Sprint 1-3 Bootstrap',
+        "- [x] Audited cutover\nlegacy_cutover_cohort: SCRUM-433\n",
+        'SCRUM-762 [P3]: bootstrap',
+        fn (string $k): array => ['ok' => true, 'issue' => $missingEvidenceIssue, 'error' => '']
+    );
+    gate_assert($g2LegacyOk['ok'] && in_array('SCRUM-762', $g2LegacyOk['legacy_exempt'], true), 'Gate-2 accepts legacy_cutover_cohort for SCRUM-433 and #1-#12 (SCRUM-664..SCRUM-762)');
+
     // 2. Secret redaction & timezone
     gate_assert(str_ends_with(date('Y-m-d H:i:s P'), '+08:00'), 'timezone is Asia/Manila (+08:00)');
     $redacted = gate_redact('Authorization: Bearer secretToken123456 ATATT3xFakeToken', ['secretToken123456']);
@@ -2603,14 +2745,30 @@ if (PHP_SAPI === 'cli' && (defined('ACTS_JIRA_GATE_FORWARDED') || realpath($_SER
     }
     if ($cmd === 'verify-release-pr') {
         [$title, $body, $commits] = read_github_pr_context();
-        $res = evaluate_release_pr($title, $body, $commits);
+        $cfg = gate_load_jira_config();
+        if (!$cfg['configured']) {
+            fwrite(STDERR, "GATE-2 FAIL: Missing Jira credentials (JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN) to verify tst release evidence.\n");
+            exit(1);
+        }
+        $fetcher = static function (string $key) use ($cfg): array {
+            $url = "{$cfg['JIRA_BASE_URL']}/rest/api/3/issue/" . rawurlencode($key)
+                . '?fields=status,customfield_10050,customfield_10051,comment,attachment';
+            $res = gate_http_request('GET', $url, $cfg);
+            return [
+                'ok' => $res['ok'] && is_array($res['body']),
+                'issue' => is_array($res['body']) ? $res['body'] : null,
+                'error' => (string) ($res['error'] ?? ''),
+            ];
+        };
+        $res = evaluate_release_pr($title, $body, $commits, $fetcher);
         if (!$res['ok']) {
             foreach ($res['errors'] as $err) {
                 fwrite(STDERR, "GATE-2 FAIL: {$err}\n");
             }
             exit(1);
         }
-        fwrite(STDOUT, 'GATE-2 PASS: Verified release PR keys (' . implode(', ', $res['keys']) . ') at ' . date('Y-m-d H:i:s P') . "\n");
+        $exemptNote = $res['legacy_exempt'] !== [] ? ' | legacy_cutover_cohort: ' . implode(', ', $res['legacy_exempt']) : '';
+        fwrite(STDOUT, 'GATE-2 PASS: Verified release PR keys (' . implode(', ', $res['keys']) . ')' . $exemptNote . ' at ' . date('Y-m-d H:i:s P') . "\n");
         exit(0);
     }
     if ($cmd === 'audit-sprint') {

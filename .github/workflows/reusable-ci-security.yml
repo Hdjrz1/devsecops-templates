@@ -32,6 +32,13 @@ on:
         required: false
         type: boolean
         default: false
+    secrets:
+      JIRA_BASE_URL:
+        required: false
+      JIRA_EMAIL:
+        required: false
+      JIRA_API_TOKEN:
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -55,6 +62,7 @@ jobs:
           php -l scripts/validate_skills.php
           php -l scripts/jira_sync.php
           php -l scripts/jira_dev_gate.php
+          php -l scripts/build_sprint_manifest.php
           php -l scripts/sync_repo_standards.php
           php -l templates/scripts/jira_dev_gate.php
           php -l templates/migrate.php
@@ -63,6 +71,7 @@ jobs:
           php scripts/validate_skills.php .
           php scripts/jira_sync.php --self-test
           php scripts/jira_dev_gate.php --self-test
+          php scripts/build_sprint_manifest.php --self-test
           php scripts/sync_repo_standards.php --self-test
           php templates/scripts/jira_dev_gate.php --self-test
           php templates/migrate.php --self-test
@@ -287,6 +296,10 @@ jobs:
 
       - name: Gate 2 — Verify release PR evidence on tst
         if: ${{ github.base_ref == 'tst' }}
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
         run: |
           if [ -f "scripts/jira_dev_gate.php" ]; then
             php scripts/jira_dev_gate.php verify-release-pr
