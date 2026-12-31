@@ -26,8 +26,8 @@ function manifest_repo_registry(): array
             'role' => 'db_owner',
             'github' => 'Hdjrz1/employeeactscollegeseduph',
             'dir' => 'employeeactscollegeseduph',
-            'tst_base_url' => 'https://tst-employee.actscolleges.edu.ph',
-            'tst_health_url' => 'https://tst-employee.actscolleges.edu.ph/api/health.php',
+            'tst_base_url' => 'https://tst.employee.actscolleges.edu.ph',
+            'tst_health_url' => 'https://tst.employee.actscolleges.edu.ph/api/health.php',
             'db_target' => 'actscolleges_test',
             'conditional' => false,
         ],
@@ -36,8 +36,8 @@ function manifest_repo_registry(): array
             'role' => 'db_owner',
             'github' => 'Hdjrz1/libraryactscollegeseduph',
             'dir' => 'libraryactscollegeseduph',
-            'tst_base_url' => 'https://tst-library.actscolleges.edu.ph',
-            'tst_health_url' => 'https://tst-library.actscolleges.edu.ph/api/health.php',
+            'tst_base_url' => 'https://tst.library.actscolleges.edu.ph',
+            'tst_health_url' => 'https://tst.library.actscolleges.edu.ph/api/health.php',
             'db_target' => 'actscolleges_library_test',
             'conditional' => false,
         ],
@@ -46,8 +46,8 @@ function manifest_repo_registry(): array
             'role' => 'non_db_owner',
             'github' => 'Hdjrz1/student-actscollegeseduph',
             'dir' => 'student-actscollegeseduph',
-            'tst_base_url' => 'https://tst-student.actscolleges.edu.ph',
-            'tst_health_url' => 'https://tst-student.actscolleges.edu.ph/api/health.php',
+            'tst_base_url' => 'https://tst.student.actscolleges.edu.ph',
+            'tst_health_url' => 'https://tst.student.actscolleges.edu.ph/api/health.php',
             'db_target' => null,
             'conditional' => false,
         ],
@@ -56,8 +56,8 @@ function manifest_repo_registry(): array
             'role' => 'non_db_owner',
             'github' => 'Hdjrz1/parent-actscollegeseduph',
             'dir' => 'parent-actscollegeseduph',
-            'tst_base_url' => 'https://tst-parent.actscolleges.edu.ph',
-            'tst_health_url' => 'https://tst-parent.actscolleges.edu.ph/api/health.php',
+            'tst_base_url' => 'https://tst.parent.actscolleges.edu.ph',
+            'tst_health_url' => 'https://tst.parent.actscolleges.edu.ph/api/health.php',
             'db_target' => null,
             'conditional' => false,
         ],
@@ -66,8 +66,8 @@ function manifest_repo_registry(): array
             'role' => 'non_db_owner',
             'github' => 'Hdjrz1/admissionactscollegeseduph',
             'dir' => 'admissionactscollegeseduph',
-            'tst_base_url' => 'https://tst-admission.actscolleges.edu.ph',
-            'tst_health_url' => 'https://tst-admission.actscolleges.edu.ph/api/health.php',
+            'tst_base_url' => 'https://tst.admission.actscolleges.edu.ph',
+            'tst_health_url' => 'https://tst.admission.actscolleges.edu.ph/api/health.php',
             'db_target' => null,
             'conditional' => false,
         ],
@@ -86,8 +86,8 @@ function manifest_repo_registry(): array
             'role' => 'non_db_owner',
             'github' => 'Hdjrz1/careersactcollegeseduph',
             'dir' => 'careersactcollegeseduph',
-            'tst_base_url' => 'https://tst-careers.actscolleges.edu.ph',
-            'tst_health_url' => 'https://tst-careers.actscolleges.edu.ph/api/health.php',
+            'tst_base_url' => 'https://tst.careers.actscolleges.edu.ph',
+            'tst_health_url' => 'https://tst.careers.actscolleges.edu.ph/api/health.php',
             'db_target' => null,
             'conditional' => false,
         ],
@@ -96,8 +96,8 @@ function manifest_repo_registry(): array
             'role' => 'conditional_edge',
             'github' => 'Hdjrz1/actscolleges-rfid',
             'dir' => 'actscolleges-rfid',
-            'tst_base_url' => 'https://tst-rfid.actscolleges.edu.ph',
-            'tst_health_url' => 'https://tst-rfid.actscolleges.edu.ph/health',
+            'tst_base_url' => 'https://tst.rfid.actscolleges.edu.ph',
+            'tst_health_url' => 'https://tst.rfid.actscolleges.edu.ph/health',
             'db_target' => null,
             'conditional' => true,
         ],
@@ -294,9 +294,23 @@ function manifest_fetch_verified_stories(string $sprintId, ?string $offlinePath 
     ];
 }
 
-function manifest_resolve_dev_sha(string $repoDir, string $workspaceRoot): ?string
+function manifest_resolve_dev_sha(string $repoDir, string $workspaceRoot, string $githubSlug = ''): ?string
 {
-    $path = rtrim($workspaceRoot, "\\/") . '/' . $repoDir;
+    $root = rtrim($workspaceRoot, "\\/");
+    $path = $root . '/' . $repoDir;
+    if (!is_dir($path . '/.git') && $githubSlug !== '' && is_dir($root)) {
+        // Fallback: match sibling git clones whose origin remote points to $githubSlug.
+        foreach (glob($root . '/*', GLOB_ONLYDIR) ?: [] as $cand) {
+            if (!is_dir($cand . '/.git')) {
+                continue;
+            }
+            $rem = gate_exec_git($cand, ['remote', 'get-url', 'origin']);
+            if ($rem['code'] === 0 && stripos(trim($rem['stdout']), $githubSlug) !== false) {
+                $path = $cand;
+                break;
+            }
+        }
+    }
     if (!is_dir($path . '/.git')) {
         return null;
     }
@@ -341,7 +355,7 @@ function manifest_build(string $sprintId, array $stories, string $workspaceRoot,
             'key' => $meta['key'],
             'role' => $meta['role'],
             'github' => $meta['github'],
-            'dev_commit_sha' => manifest_resolve_dev_sha($meta['dir'], $workspaceRoot),
+            'dev_commit_sha' => manifest_resolve_dev_sha($meta['dir'], $workspaceRoot, $meta['github']),
             'tst_base_url' => $meta['tst_base_url'],
             'tst_health_url' => $meta['tst_health_url'],
             'db_target' => $meta['db_target'],
@@ -411,7 +425,7 @@ function manifest_run_self_test(): array
     $registry = manifest_repo_registry();
     $keys = array_keys($registry);
     gate_assert($keys[0] === 'employee' && $keys[1] === 'library', 'DB-owners employee and library are ordered first');
-    gate_assert($registry['careers']['tst_base_url'] === 'https://tst-careers.actscolleges.edu.ph', 'careers tst URL matches AC');
+    gate_assert($registry['careers']['tst_base_url'] === 'https://tst.careers.actscolleges.edu.ph', 'careers tst URL matches live DNS');
     gate_assert($registry['rfid']['conditional'] === true, 'rfid is marked conditional');
 
     $validSafety = manifest_validate_tst_safety(manifest_default_tst_safety_contract());
