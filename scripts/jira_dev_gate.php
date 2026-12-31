@@ -9,6 +9,9 @@ declare(strict_types=1);
  *   php scripts/jira_dev_gate.php verify-release-pr
  *   php scripts/jira_dev_gate.php audit-sprint <SPRINT_ID> [--offline=<path>] [--json]
  *   php scripts/jira_dev_gate.php start <SCRUM-###> --slug=<short-slug> [--repo=<path>] [--dry-run]
+ *   php scripts/jira_dev_gate.php plan <SCRUM-###> --file=<path> [--archetype=A|B] [--repo=<path>] [--dry-run]
+ *   php scripts/jira_dev_gate.php phase <SCRUM-###> --phase=P<1|2|3> [--decisions=...] [--verify-cmd=...] [--verify-out=...] [--deviations=...] [--repo=<path>] [--dry-run]
+ *   php scripts/jira_dev_gate.php verify-phases <SCRUM-###> [--repo=<path>]
  *   php scripts/jira_dev_gate.php --self-test
  */
 
@@ -1101,6 +1104,435 @@ function gate_cmd_start(array $parsed): int
     return 0;
 }
 
+// --- Phase 2-3: plan, phase & Anti-Batching Inspector (SCRUM-761) ---
+
+function gate_has_local_file_uri(string $text): bool
+{
+    return preg_match('#file:///#i', $text) === 1;
+}
+
+function gate_resolve_git_dir(string $repoDir): ?string
+{
+    $gd = gate_exec_git($repoDir, ['rev-parse', '--git-dir']);
+    if ($gd['code'] !== 0 || trim($gd['stdout']) === '') {
+        return null;
+    }
+    $raw = trim($gd['stdout']);
+    $isAbs = str_starts_with($raw, '/') || preg_match('/^[A-Za-z]:[\\\\\/]/', $raw) === 1;
+    return $isAbs ? $raw : rtrim($repoDir, "\\/") . DIRECTORY_SEPARATOR . $raw;
+}
+
+/**
+ * Validates a 4-phase plan markdown file (Archetype A or B, P1..P4 present, zero file:/// links).
+ *
+ * @return array{ok: bool, archetype: string, phases: list<array{0: string, 1: string}>, errors: list<string>}
+ */
+function gate_validate_plan_markdown(string $content, string $explicitArchetype = ''): array
+{
+    $errors = [];
+    if (gate_has_local_file_uri($content)) {
+        $errors[] = 'Plan file contains forbidden local file:/// link(s).';
+    }
+
+    $archetype = strtoupper(trim($explicitArchetype));
+    if ($archetype === '') {
+        if (preg_match('/\bArchetype\s+([AB])\b/i', $content, $m)) {
+            $archetype = strtoupper($m[1]);
+        }
+    }
+    if (!in_array($archetype, ['A', 'B'], true)) {
+        $errors[] = 'Missing or invalid Archetype declaration (expected Archetype A or Archetype B, or pass --archetype=A|B).';
+    }
+
+    $phases = [];
+    foreach (['P1', 'P2', 'P3', 'P4'] as $p) {
+        $num = substr($p, 1);
+        if (preg_match('/^(?:#+\s*)?(?:\*\*)?(?:\[' . $p . '\]|' . $p . '|Phase\s+' . $num . ')\b[:\s—–-]*(.*)$/im', $content, $m)) {
+            $desc = trim(strip_tags((string) ($m[1] ?? '')), " *`|");
+            $phases[] = [$p, $desc !== '' ? $desc : "Phase {$num}"];
+        } else {
+            $errors[] = "Plan is missing required {$p} / Phase {$num} section.";
+        }
+    }
+
+    return [
+        'ok' => $errors === [],
+        'archetype' => $archetype,
+        'phases' => $phases,
+        'errors' => $errors,
+    ];
+}
+
+/**
+ * @param list<array{0: string, 1: string}> $phaseRows
+ * @return array<string, mixed>
+ */
+function gate_build_plan_adf(string $issueKey, string $archetype, array $phaseRows, string $stamp): array
+{
+    $archLabel = $archetype === 'A' ? 'Archetype A (Full-Stack UI Story)' : 'Archetype B (Backend/DB/DevOps Story)';
+    return gate_adf_doc([
+        [
+            'type' => 'paragraph',
+            'content' => [
+                ['type' => 'text', 'text' => "[GATE-PLAN | {$stamp}]", 'marks' => [['type' => 'strong']]],
+                ['type' => 'text', 'text' => " {$issueKey} — {$archLabel}"],
+            ],
+        ],
+        gate_adf_table(['Phase', 'Planned Scope'], $phaseRows),
+    ]);
+}
+
+/**
+ * Finds the latest atomic commit matching `^SCRUM-### [P<n>]: <summary>`.
+ *
+ * @param list<array{sha: string, short_sha: string, date: string, subject: string, files?: list<string>}> $commits
+ * @return array{sha: string, short_sha: string, date: string, subject: string, files?: list<string>}|null
+ */
+function gate_find_phase_commit(array $commits, string $issueKey, string $phase): ?array
+{
+    $pattern = '/^' . preg_quote(strtoupper($issueKey), '/') . '\s+\[' . preg_quote(strtoupper($phase), '/') . '\]:\s+.+/i';
+    foreach ($commits as $commit) {
+        if (preg_match($pattern, trim($commit['subject'])) === 1) {
+            return $commit;
+        }
+    }
+    return null;
+}
+
+/**
+ * @return array<string, mixed>
+ */
+function gate_build_phase_adf(
+    string $issueKey,
+    string $phase,
+    string $stamp,
+    string $windowElapsed,
+    string $commitSummary,
+    string $decisions,
+    string $verification,
+    string $deviations
+): array {
+    return gate_adf_doc([
+        [
+            'type' => 'paragraph',
+            'content' => [
+                ['type' => 'text', 'text' => "[GATE-{$phase} | {$stamp}]", 'marks' => [['type' => 'strong']]],
+                ['type' => 'text', 'text' => " {$issueKey} incremental phase progress"],
+            ],
+        ],
+        gate_adf_table(
+            ['Phase Window & Elapsed Mins', 'Commit SHA & Modified Files', 'Key Decisions', 'Verification Command & Output', 'Plan Deviations'],
+            [[$windowElapsed, $commitSummary, $decisions, $verification, $deviations]]
+        ),
+    ]);
+}
+
+/**
+ * Reusable anti-batching check consumed by `verify-phases` and SCRUM-762 `end-gate`.
+ *
+ * @param list<array<string, mixed>> $comments
+ * @param list<string> $commitSubjects
+ * @return array{ok: bool, code: string, errors: list<string>, timestamps: array<string, int>, phase_minutes: array<string, float>}
+ */
+function gate_check_anti_batching(array $comments, array $commitSubjects, string $issueKey, int $minSpacingSeconds = 60): array
+{
+    $key = strtoupper($issueKey);
+    $timestamps = [];
+    foreach ($comments as $cm) {
+        if (!is_array($cm)) {
+            continue;
+        }
+        $body = gate_adf_to_text($cm['body'] ?? '');
+        $createdRaw = (string) ($cm['created'] ?? '');
+        $createdTs = $createdRaw !== '' ? strtotime($createdRaw) : false;
+        if ($createdTs === false) {
+            continue;
+        }
+        foreach (['PLAN', 'P1', 'P2', 'P3'] as $tag) {
+            if (!isset($timestamps[$tag]) && preg_match('/\[GATE-' . $tag . '\b/i', $body) === 1) {
+                $timestamps[$tag] = $createdTs;
+            }
+        }
+    }
+
+    $errors = [];
+    foreach (['PLAN', 'P1', 'P2', 'P3'] as $tag) {
+        if (!isset($timestamps[$tag])) {
+            $errors[] = "Missing [GATE-{$tag}] comment on {$key}.";
+        }
+    }
+
+    $phaseMinutes = [];
+    if (isset($timestamps['PLAN'], $timestamps['P1'], $timestamps['P2'], $timestamps['P3'])) {
+        if ($timestamps['P1'] < $timestamps['PLAN']) {
+            $errors[] = 'Out-of-order timestamps: [GATE-P1] posted before [GATE-PLAN].';
+        }
+        if ($timestamps['P2'] <= $timestamps['P1']) {
+            $errors[] = 'Out-of-order timestamps: [GATE-P2] is not after [GATE-P1].';
+        }
+        if ($timestamps['P3'] <= $timestamps['P2']) {
+            $errors[] = 'Out-of-order timestamps: [GATE-P3] is not after [GATE-P2].';
+        }
+        $d12 = $timestamps['P2'] - $timestamps['P1'];
+        $d23 = $timestamps['P3'] - $timestamps['P2'];
+        if ($d12 >= 0 && $d12 < $minSpacingSeconds) {
+            $errors[] = "Batching detected: [GATE-P2] posted only {$d12}s after [GATE-P1] (minimum {$minSpacingSeconds}s).";
+        }
+        if ($d23 >= 0 && $d23 < $minSpacingSeconds) {
+            $errors[] = "Batching detected: [GATE-P3] posted only {$d23}s after [GATE-P2] (minimum {$minSpacingSeconds}s).";
+        }
+        $phaseMinutes['P1'] = round(max(0, $timestamps['P1'] - $timestamps['PLAN']) / 60, 1);
+        $phaseMinutes['P2'] = round(max(0, $d12) / 60, 1);
+        $phaseMinutes['P3'] = round(max(0, $d23) / 60, 1);
+    }
+
+    foreach (['P1', 'P2', 'P3'] as $p) {
+        $pat = '/^' . preg_quote($key, '/') . '\s+\[' . $p . '\]:\s+.+/i';
+        $found = false;
+        foreach ($commitSubjects as $subj) {
+            if (preg_match($pat, trim($subj)) === 1) {
+                $found = true;
+                break;
+            }
+        }
+        if (!$found) {
+            $errors[] = "Missing atomic git commit matching '{$key} [{$p}]: <summary>'.";
+        }
+    }
+
+    return [
+        'ok' => $errors === [],
+        'code' => $errors === [] ? 'OK' : 'ANTI_BATCH_VIOLATION',
+        'errors' => $errors,
+        'timestamps' => $timestamps,
+        'phase_minutes' => $phaseMinutes,
+    ];
+}
+
+/**
+ * @param array{positional: list<string>, options: array<string, string|true>} $parsed
+ */
+function gate_cmd_plan(array $parsed): int
+{
+    $key = gate_validate_scrum_key((string) ($parsed['positional'][0] ?? ''));
+    $planFile = trim((string) (is_string($parsed['options']['file'] ?? null) ? $parsed['options']['file'] : ''));
+    $explicitArch = trim((string) (is_string($parsed['options']['archetype'] ?? null) ? $parsed['options']['archetype'] : ''));
+    $repoDir = trim((string) (is_string($parsed['options']['repo'] ?? null) ? $parsed['options']['repo'] : (getcwd() ?: '.')));
+    $dryRun = isset($parsed['options']['dry-run']);
+
+    if ($key === null || $planFile === '' || !is_file($planFile)) {
+        fwrite(STDERR, "PLAN FAIL: Usage: php scripts/jira_dev_gate.php plan <SCRUM-###> --file=<plan.md> [--archetype=A|B] [--repo=<path>] [--dry-run]\n");
+        return 1;
+    }
+
+    $gitDir = gate_resolve_git_dir($repoDir);
+    if ($gitDir === null) {
+        fwrite(STDERR, "PLAN FAIL: Not a git repository: {$repoDir}\n");
+        return 1;
+    }
+
+    $receiptPath = rtrim($gitDir, "\\/") . DIRECTORY_SEPARATOR . 'acts-gate' . DIRECTORY_SEPARATOR . "{$key}.started";
+    if (!is_file($receiptPath)) {
+        fwrite(STDERR, "PLAN FAIL: Missing Gate-1 receipt ({$receiptPath}). Run `php scripts/jira_dev_gate.php start {$key} --slug=<slug>` first.\n");
+        return 1;
+    }
+
+    $br = gate_exec_git($repoDir, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    $branch = trim($br['stdout']);
+    if ($br['code'] !== 0 || preg_match('/^feature\/' . preg_quote($key, '/') . '-/i', $branch) !== 1) {
+        fwrite(STDERR, "PLAN FAIL: Expected branch matching feature/{$key}-*, got '{$branch}'.\n");
+        return 1;
+    }
+
+    $cnt = gate_exec_git($repoDir, ['rev-list', '--count', 'origin/dev..HEAD']);
+    if ($cnt['code'] !== 0 || trim($cnt['stdout']) !== '0') {
+        $ahead = trim($cnt['stdout']) !== '' ? trim($cnt['stdout']) : 'unknown';
+        fwrite(STDERR, "PLAN FAIL: Pre-code plan requires 0 commits ahead of origin/dev on {$branch} (found {$ahead}).\n");
+        return 1;
+    }
+
+    $planCheck = gate_validate_plan_markdown((string) file_get_contents($planFile), $explicitArch);
+    if (!$planCheck['ok']) {
+        foreach ($planCheck['errors'] as $err) {
+            fwrite(STDERR, "PLAN FAIL: {$err}\n");
+        }
+        return 1;
+    }
+
+    $stamp = date('Y-m-d H:i +08:00');
+    $adf = gate_build_plan_adf($key, $planCheck['archetype'], $planCheck['phases'], $stamp);
+
+    if ($dryRun) {
+        fwrite(STDOUT, "PLAN DRY-RUN PASS: {$key} | Archetype {$planCheck['archetype']} | attachment={$key}-plan.md | [GATE-PLAN | {$stamp}] | 0 commits ahead of origin/dev\n");
+        return 0;
+    }
+
+    $cfg = gate_load_jira_config();
+    if (!$cfg['configured']) {
+        fwrite(STDERR, "PLAN FAIL: Missing Jira credentials (JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN).\n");
+        return 1;
+    }
+
+    $up = gate_upload_attachment($key, $planFile, "{$key}-plan.md", $cfg);
+    if (!$up['ok']) {
+        fwrite(STDERR, "PLAN FAIL: Attachment upload failed ({$up['error']}).\n");
+        return 1;
+    }
+
+    $cm = gate_http_request('POST', "{$cfg['JIRA_BASE_URL']}/rest/api/3/issue/" . rawurlencode($key) . '/comment', $cfg, ['body' => $adf]);
+    if (!$cm['ok']) {
+        fwrite(STDERR, "PLAN FAIL: Failed to post [GATE-PLAN] comment ({$cm['error']}).\n");
+        return 1;
+    }
+
+    fwrite(STDOUT, "PLAN PASS: Attached {$key}-plan.md and posted [GATE-PLAN | {$stamp}] on {$key}.\n");
+    return 0;
+}
+
+/**
+ * @param array{positional: list<string>, options: array<string, string|true>} $parsed
+ */
+function gate_cmd_phase(array $parsed): int
+{
+    $key = gate_validate_scrum_key((string) ($parsed['positional'][0] ?? ''));
+    $phase = strtoupper(trim((string) (is_string($parsed['options']['phase'] ?? null) ? $parsed['options']['phase'] : '')));
+    $repoDir = trim((string) (is_string($parsed['options']['repo'] ?? null) ? $parsed['options']['repo'] : (getcwd() ?: '.')));
+    $decisions = trim((string) (is_string($parsed['options']['decisions'] ?? null) ? $parsed['options']['decisions'] : 'Followed approved plan.'));
+    $verifyCmd = trim((string) (is_string($parsed['options']['verify-cmd'] ?? null) ? $parsed['options']['verify-cmd'] : 'n/a'));
+    $verifyOut = trim((string) (is_string($parsed['options']['verify-out'] ?? null) ? $parsed['options']['verify-out'] : 'PASS'));
+    $deviations = trim((string) (is_string($parsed['options']['deviations'] ?? null) ? $parsed['options']['deviations'] : 'None'));
+    $dryRun = isset($parsed['options']['dry-run']);
+
+    if ($key === null || !in_array($phase, ['P1', 'P2', 'P3'], true)) {
+        fwrite(STDERR, "PHASE FAIL: Usage: php scripts/jira_dev_gate.php phase <SCRUM-###> --phase=P<1|2|3> [--decisions=...] [--verify-cmd=...] [--verify-out=...] [--deviations=...] [--repo=<path>] [--dry-run]\n");
+        return 1;
+    }
+
+    foreach ([$decisions, $verifyCmd, $verifyOut, $deviations] as $val) {
+        if (gate_has_local_file_uri($val)) {
+            fwrite(STDERR, "PHASE FAIL: Local file:/// links are forbidden in Jira phase comments.\n");
+            return 1;
+        }
+    }
+
+    $log = gate_exec_git($repoDir, ['log', 'origin/dev..HEAD', '--pretty=format:%H|%h|%cI|%s']);
+    if ($log['code'] !== 0) {
+        fwrite(STDERR, 'PHASE FAIL: Could not inspect git history against origin/dev: ' . trim($log['stderr']) . "\n");
+        return 1;
+    }
+
+    $commits = [];
+    foreach (preg_split('/\r?\n/', trim($log['stdout'])) ?: [] as $line) {
+        $parts = explode('|', $line, 4);
+        if (count($parts) === 4) {
+            $commits[] = ['sha' => $parts[0], 'short_sha' => $parts[1], 'date' => $parts[2], 'subject' => $parts[3]];
+        }
+    }
+
+    $match = gate_find_phase_commit($commits, $key, $phase);
+    if ($match === null) {
+        fwrite(STDERR, "PHASE FAIL: No atomic commit matching '{$key} [{$phase}]: <summary>' found ahead of origin/dev.\n");
+        return 1;
+    }
+
+    $filesRes = gate_exec_git($repoDir, ['show', '--pretty=', '--name-only', $match['sha']]);
+    $files = array_values(array_filter(array_map('trim', preg_split('/\r?\n/', $filesRes['stdout']) ?: []), static fn(string $f): bool => $f !== ''));
+    $commitSummary = $match['short_sha'] . ' — ' . ($files !== [] ? implode(', ', $files) : '(no files)');
+
+    $stamp = date('Y-m-d H:i +08:00');
+    $nowTs = time();
+    $windowElapsed = "{$stamp} (elapsed: n/a)";
+    $verification = "{$verifyCmd} => {$verifyOut}";
+
+    if ($dryRun) {
+        $adf = gate_build_phase_adf($key, $phase, $stamp, $windowElapsed, $commitSummary, $decisions, $verification, $deviations);
+        fwrite(STDOUT, "PHASE DRY-RUN PASS: {$key} [{$phase}] | commit={$match['short_sha']} | files=" . count($files) . "\n");
+        fwrite(STDOUT, gate_adf_to_text($adf));
+        return 0;
+    }
+
+    $cfg = gate_load_jira_config();
+    if (!$cfg['configured']) {
+        fwrite(STDERR, "PHASE FAIL: Missing Jira credentials (JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN).\n");
+        return 1;
+    }
+
+    $issueUrl = "{$cfg['JIRA_BASE_URL']}/rest/api/3/issue/" . rawurlencode($key);
+    $prevTag = match ($phase) {
+        'P1' => 'PLAN',
+        'P2' => 'P1',
+        'P3' => 'P2',
+    };
+    $cmList = gate_http_request('GET', "{$issueUrl}/comment?maxResults=100", $cfg);
+    if (!$cmList['ok'] || !is_array($cmList['body']['comments'] ?? null)) {
+        fwrite(STDERR, "PHASE FAIL: Could not fetch comments for {$key} ({$cmList['error']}).\n");
+        return 1;
+    }
+    $prevTs = null;
+    foreach ($cmList['body']['comments'] as $cm) {
+        if (!is_array($cm)) {
+            continue;
+        }
+        if (preg_match('/\[GATE-' . $prevTag . '\b/i', gate_adf_to_text($cm['body'] ?? '')) === 1) {
+            $parsedTs = strtotime((string) ($cm['created'] ?? ''));
+            if ($parsedTs !== false) {
+                $prevTs = $parsedTs;
+            }
+        }
+    }
+    if ($prevTs === null) {
+        fwrite(STDERR, "PHASE FAIL: Prerequisite [GATE-{$prevTag}] comment not found on {$key}.\n");
+        return 1;
+    }
+
+    $elapsedMins = round(max(0, $nowTs - $prevTs) / 60, 1);
+    $windowElapsed = date('H:i', $prevTs) . ' -> ' . date('H:i', $nowTs) . " +08:00 ({$elapsedMins} min)";
+
+    $adf = gate_build_phase_adf($key, $phase, $stamp, $windowElapsed, $commitSummary, $decisions, $verification, $deviations);
+    $post = gate_http_request('POST', "{$issueUrl}/comment", $cfg, ['body' => $adf]);
+    if (!$post['ok']) {
+        fwrite(STDERR, "PHASE FAIL: Failed to post [GATE-{$phase}] comment ({$post['error']}).\n");
+        return 1;
+    }
+
+    fwrite(STDOUT, "PHASE PASS: Posted [GATE-{$phase} | {$stamp}] on {$key} (commit {$match['short_sha']}, {$elapsedMins} min).\n");
+    return 0;
+}
+
+/**
+ * @param array{positional: list<string>, options: array<string, string|true>} $parsed
+ */
+function gate_cmd_verify_phases(array $parsed): int
+{
+    $key = gate_validate_scrum_key((string) ($parsed['positional'][0] ?? ''));
+    $repoDir = trim((string) (is_string($parsed['options']['repo'] ?? null) ? $parsed['options']['repo'] : (getcwd() ?: '.')));
+    if ($key === null) {
+        fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php verify-phases <SCRUM-###> [--repo=<path>]\n");
+        return 1;
+    }
+    $cfg = gate_load_jira_config();
+    if (!$cfg['configured']) {
+        fwrite(STDERR, "VERIFY-PHASES FAIL: Missing Jira credentials.\n");
+        return 1;
+    }
+    $cmList = gate_http_request('GET', "{$cfg['JIRA_BASE_URL']}/rest/api/3/issue/" . rawurlencode($key) . '/comment?maxResults=100', $cfg);
+    if (!$cmList['ok'] || !is_array($cmList['body']['comments'] ?? null)) {
+        fwrite(STDERR, "VERIFY-PHASES FAIL: Could not fetch comments for {$key} ({$cmList['error']}).\n");
+        return 1;
+    }
+    $log = gate_exec_git($repoDir, ['log', 'origin/dev..HEAD', '--pretty=format:%s']);
+    $subjects = $log['code'] === 0 ? array_values(array_filter(preg_split('/\r?\n/', $log['stdout']) ?: [], static fn(string $s): bool => trim($s) !== '')) : [];
+    $res = gate_check_anti_batching($cmList['body']['comments'], $subjects, $key);
+    if (!$res['ok']) {
+        foreach ($res['errors'] as $err) {
+            fwrite(STDERR, "{$res['code']}: {$err}\n");
+        }
+        return 1;
+    }
+    fwrite(STDOUT, "VERIFY-PHASES PASS: {$key} passed chronological & anti-batching checks.\n");
+    return 0;
+}
+
 // --- Self-Test ---
 
 function gate_assert(bool $cond, string $label): void
@@ -1248,7 +1680,55 @@ MD;
         @rmdir($tmpGit);
     }
 
-    fwrite(STDOUT, "PASS: jira_dev_gate.php self-test passed (verify-release-pr + audit-sprint + start).\n");
+    // 7. Phase 2-3 plan, phase & anti-batching inspector
+    $planA = "# Plan\nArchetype A\n## P1: UI states\n## P2: API & RBAC\n## P3: Core PDO migration\n## P4: Verification\n";
+    $pvA = gate_validate_plan_markdown($planA);
+    gate_assert($pvA['ok'] && $pvA['archetype'] === 'A' && count($pvA['phases']) === 4, 'validates Archetype A 4-phase plan');
+    $planBad = "# Plan\nArchetype B\nSee file:///C:/secret\n## P1: Contract\n";
+    $pvBad = gate_validate_plan_markdown($planBad);
+    gate_assert(!$pvBad['ok'] && count($pvBad['errors']) >= 2, 'rejects file:/// URI and missing phases in plan');
+    $planAdf = gate_build_plan_adf('SCRUM-761', 'A', $pvA['phases'], '2026-12-31 11:00 +08:00');
+    gate_assert(str_contains(gate_adf_to_text($planAdf), '[GATE-PLAN | 2026-12-31 11:00 +08:00]'), 'plan ADF includes [GATE-PLAN] stamp');
+
+    $phaseCommits = [
+        ['sha' => 'abc123def456', 'short_sha' => 'abc123d', 'date' => '2026-12-31T11:10:00+08:00', 'subject' => 'SCRUM-761 [P1]: add plan command'],
+    ];
+    gate_assert(gate_find_phase_commit($phaseCommits, 'SCRUM-761', 'P1') !== null, 'finds atomic [P1] commit');
+    gate_assert(gate_find_phase_commit($phaseCommits, 'SCRUM-761', 'P2') === null, 'rejects missing [P2] commit');
+    $phaseAdf = gate_build_phase_adf('SCRUM-761', 'P1', '2026-12-31 11:10 +08:00', '11:00 -> 11:10 +08:00 (10 min)', 'abc123d — scripts/jira_dev_gate.php', 'Used ADF v1', 'php -l => OK', 'None');
+    $phaseText = gate_adf_to_text($phaseAdf);
+    gate_assert(str_contains($phaseText, 'Phase Window & Elapsed Mins') && str_contains($phaseText, 'Plan Deviations') && !gate_has_local_file_uri($phaseText), 'phase ADF renders 5-column table without file:/// links');
+
+    $okComments = [
+        ['created' => '2026-12-31T10:00:00+08:00', 'body' => '[GATE-PLAN | 2026-12-31 10:00 +08:00]'],
+        ['created' => '2026-12-31T10:05:00+08:00', 'body' => '[GATE-P1 | 2026-12-31 10:05 +08:00]'],
+        ['created' => '2026-12-31T10:12:00+08:00', 'body' => '[GATE-P2 | 2026-12-31 10:12 +08:00]'],
+        ['created' => '2026-12-31T10:20:00+08:00', 'body' => '[GATE-P3 | 2026-12-31 10:20 +08:00]'],
+    ];
+    $okSubjects = ['SCRUM-761 [P1]: a', 'SCRUM-761 [P2]: b', 'SCRUM-761 [P3]: c'];
+    gate_assert(gate_check_anti_batching($okComments, $okSubjects, 'SCRUM-761')['ok'], 'anti-batching passes staggered P1..P3 with commits');
+
+    $batchedComments = [
+        ['created' => '2026-12-31T10:00:00+08:00', 'body' => '[GATE-PLAN]'],
+        ['created' => '2026-12-31T10:20:00+08:00', 'body' => '[GATE-P1]'],
+        ['created' => '2026-12-31T10:20:20+08:00', 'body' => '[GATE-P2]'],
+        ['created' => '2026-12-31T10:20:40+08:00', 'body' => '[GATE-P3]'],
+    ];
+    $batchedRes = gate_check_anti_batching($batchedComments, $okSubjects, 'SCRUM-761');
+    gate_assert(!$batchedRes['ok'] && $batchedRes['code'] === 'ANTI_BATCH_VIOLATION', 'flags ANTI_BATCH_VIOLATION for <60s batch comments');
+
+    $missingP2 = gate_check_anti_batching([$okComments[0], $okComments[1], $okComments[3]], ['SCRUM-761 [P1]: a', 'SCRUM-761 [P2]: b'], 'SCRUM-761');
+    gate_assert(!$missingP2['ok'] && $missingP2['code'] === 'ANTI_BATCH_VIOLATION', 'flags ANTI_BATCH_VIOLATION for missing P2 comment and P3 commit');
+
+    $outOfOrder = gate_check_anti_batching([
+        ['created' => '2026-12-31T10:00:00+08:00', 'body' => '[GATE-PLAN]'],
+        ['created' => '2026-12-31T10:15:00+08:00', 'body' => '[GATE-P1]'],
+        ['created' => '2026-12-31T10:10:00+08:00', 'body' => '[GATE-P2]'],
+        ['created' => '2026-12-31T10:20:00+08:00', 'body' => '[GATE-P3]'],
+    ], $okSubjects, 'SCRUM-761');
+    gate_assert(!$outOfOrder['ok'] && $outOfOrder['code'] === 'ANTI_BATCH_VIOLATION', 'flags ANTI_BATCH_VIOLATION for out-of-order phase comments');
+
+    fwrite(STDOUT, "PASS: jira_dev_gate.php self-test passed (verify-release-pr + audit-sprint + start + plan/phase/anti-batching).\n");
     return 0;
 }
 
@@ -1277,7 +1757,16 @@ if (PHP_SAPI === 'cli' && (defined('ACTS_JIRA_GATE_FORWARDED') || realpath($_SER
     if ($cmd === 'start') {
         exit(gate_cmd_start($parsed));
     }
+    if ($cmd === 'plan') {
+        exit(gate_cmd_plan($parsed));
+    }
+    if ($cmd === 'phase') {
+        exit(gate_cmd_phase($parsed));
+    }
+    if ($cmd === 'verify-phases') {
+        exit(gate_cmd_verify_phases($parsed));
+    }
 
-    fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php <verify-release-pr|audit-sprint|start|--self-test>\n");
+    fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php <verify-release-pr|audit-sprint|start|plan|phase|verify-phases|--self-test>\n");
     exit(1);
 }
