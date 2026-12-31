@@ -53,8 +53,17 @@ jobs:
         run: |
           php -l scripts/sql_safety_lint.php
           php -l scripts/validate_skills.php
+          php -l scripts/jira_sync.php
+          php -l scripts/jira_dev_gate.php
+          php -l scripts/sync_repo_standards.php
+          php -l templates/scripts/jira_dev_gate.php
           php scripts/sql_safety_lint.php --self-test
           php scripts/validate_skills.php --self-test
+          php scripts/validate_skills.php .
+          php scripts/jira_sync.php --self-test
+          php scripts/jira_dev_gate.php --self-test
+          php scripts/sync_repo_standards.php --self-test
+          php templates/scripts/jira_dev_gate.php --self-test
 
   ci-security:
     name: DevSecOps Security, Lint & Test Gates
