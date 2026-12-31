@@ -9,13 +9,14 @@
 - Include negative/tamper checks (missing/invalid CSRF, unauthorized role `403`, invalid input `422`) and verify persisted DB/audit state (`transaction_id`, `Asia/Manila +08:00`).
 
 ## Phase 3 — Adjacent, Critical-Path & 3-Campus RBAC/IDOR Sweep (US-9)
+- Run `php scripts/verify_adjacent_sweep_tst.php --manifest=<manifest_path> --sweep=<sweep_path> --devtools=<dt_path> --zap=<zap_path> --out=<report_path>` (use `--dry-run` first).
 - Exercise every `adjacent` and `critical_path` entry listed in `<manifest_path>`.
-- Verify 3-campus isolation (`Main`, `Annex A`, `Annex B`) with `qa_account_roles[]` — cross-campus or cross-user IDOR attempts must fail closed (`403`).
+- Verify 3-campus isolation (`Main`, `Annex A`, `Annex B`) with `qa_account_roles[]` — unauthorized roles, out-of-campus requests, cross-user IDOR (`ADM-INIT-*`, `PRE-ADM-*`, Parent child switcher, Employee `201`), and missing `ADMIN_2FA` overrides must fail closed (`403`).
 
 ## Phase 4 — Chrome DevTools & Server Log / ZAP DAST Inspection (US-9)
-- Confirm zero uncaught console errors and zero unexpected `5xx`/`4xx` responses on `tst` flows.
-- Verify `ACTS_*_SESSID` cookies carry `HttpOnly`, `Secure`, `SameSite=Lax`.
-- Check server logs for zero stack traces/secret leaks and review OWASP ZAP baseline alerts.
+- Confirm zero uncaught console errors, zero unexpected `5xx`/`4xx` responses, and intact Bootstrap 5 modals/tables/forms across desktop + mobile viewports.
+- Verify `ACTS_*_SESSID` cookies carry `HttpOnly`, `Secure`, `SameSite=Lax` and responses carry required security headers.
+- Check `X-Regression-Probe-Token` `recent_error_count` delta (pre vs post sweep) and `zap-dast-<app>-test` for High/Medium alerts, routing any finding into US-10 triage.
 
 ## Phase 5 — Defect Triage, Rework Bounce & ADF Go/No-Go Report (US-10)
 - Never include `.env` secrets, `Bearer`/`Basic` headers, `ACTS_*_SESSID` values, non-`QA-*` PII, or `file:///` links in Jira artifacts.
