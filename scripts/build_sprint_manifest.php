@@ -218,6 +218,192 @@ function manifest_classify_blast_radius(array $stories): array
 }
 
 /**
+ * @return list<array{key: string, summary: string, status: string, repos: list<string>}>
+ */
+function manifest_filter_verified_stories(array $rawIssues): array
+{
+    $allowed = ['in review', 'uat test'];
+    $stories = [];
+    foreach ($rawIssues as $issue) {
+        $fields = is_array($issue['fields'] ?? null) ? $issue['fields'] : [];
+        $status = trim((string) ($fields['status']['name'] ?? ''));
+        if (!in_array(strtolower($status), $allowed, true)) {
+            continue;
+        }
+        $key = strtoupper(trim((string) ($issue['key'] ?? '')));
+        $summary = trim((string) ($fields['summary'] ?? ''));
+        $desc = gate_adf_to_text($fields['description'] ?? '');
+        $labels = is_array($fields['labels'] ?? null) ? array_map('strval', $fields['labels']) : [];
+        $repos = gate_infer_repos($summary, $desc, $labels);
+        $stories[] = [
+            'key' => $key,
+            'summary' => $summary,
+            'status' => $status,
+            'repos' => $repos,
+        ];
+    }
+    return $stories;
+}
+
+/**
+ * @return array{ok: bool, source: string, stories: list<array{key: string, summary: string, status: string, repos: list<string>}>, error: string}
+ */
+function manifest_fetch_verified_stories(string $sprintId, ?string $offlinePath = null): array
+{
+    $issues = [];
+    $source = '';
+    $cfg = gate_load_jira_config();
+
+    if ($offlinePath === null && $cfg['configured'] && ctype_digit($sprintId)) {
+        $startAt = 0;
+        $maxResults = 100;
+        $ok = true;
+        do {
+            $url = "{$cfg['JIRA_BASE_URL']}/rest/agile/1.0/sprint/" . rawurlencode($sprintId)
+                . "/issue?fields=summary,status,description,labels&startAt={$startAt}&maxResults={$maxResults}";
+            $res = gate_http_request('GET', $url, $cfg);
+            if (!$res['ok'] || !is_array($res['body'])) {
+                $ok = false;
+                $issues = [];
+                break;
+            }
+            $batch = is_array($res['body']['issues'] ?? null) ? $res['body']['issues'] : [];
+            $issues = array_merge($issues, $batch);
+            $total = (int) ($res['body']['total'] ?? count($issues));
+            $startAt += count($batch);
+        } while ($batch !== [] && $startAt < $total);
+        if ($ok) {
+            $source = 'live Jira';
+        }
+    }
+
+    if ($source === '') {
+        $fallback = $offlinePath ?: dirname(__DIR__) . "/docs/jira-board/sprints/sprint-{$sprintId}.md";
+        if (!is_file($fallback)) {
+            return ['ok' => false, 'source' => '', 'stories' => [], 'error' => "Live Jira unavailable and offline file not found: {$fallback}"];
+        }
+        $issues = gate_parse_offline_sprint_md((string) file_get_contents($fallback));
+        $source = "offline: {$fallback}";
+    }
+
+    return [
+        'ok' => true,
+        'source' => $source,
+        'stories' => manifest_filter_verified_stories($issues),
+        'error' => '',
+    ];
+}
+
+function manifest_resolve_dev_sha(string $repoDir, string $workspaceRoot): ?string
+{
+    $path = rtrim($workspaceRoot, "\\/") . '/' . $repoDir;
+    if (!is_dir($path . '/.git')) {
+        return null;
+    }
+    foreach (['origin/dev', 'dev', 'HEAD'] as $ref) {
+        $git = gate_exec_git($path, ['rev-parse', $ref]);
+        if ($git['code'] === 0 && preg_match('/^[0-9a-f]{40}$/i', trim($git['stdout'])) === 1) {
+            return strtolower(trim($git['stdout']));
+        }
+    }
+    return null;
+}
+
+/**
+ * @param list<array{key: string, summary: string, status: string, repos: list<string>}> $stories
+ * @param array<string, mixed>|null $safetyContract
+ * @return array{ok: bool, errors: list<string>, manifest: array<string, mixed>}
+ */
+function manifest_build(string $sprintId, array $stories, string $workspaceRoot, ?array $safetyContract = null): array
+{
+    $safety = $safetyContract ?? manifest_default_tst_safety_contract();
+    $safetyCheck = manifest_validate_tst_safety($safety);
+    if (!$safetyCheck['ok']) {
+        return ['ok' => false, 'errors' => $safetyCheck['errors'], 'manifest' => []];
+    }
+
+    $blast = manifest_classify_blast_radius($stories);
+    $storyKeysByRepo = [];
+    foreach ($stories as $s) {
+        foreach ($s['repos'] as $r) {
+            $storyKeysByRepo[$r][] = $s['key'];
+        }
+    }
+    $includeRfid = isset($storyKeysByRepo['rfid']);
+
+    $orderedRepos = [];
+    foreach (manifest_repo_registry() as $key => $meta) {
+        if ($meta['conditional'] && !$includeRfid) {
+            continue;
+        }
+        $orderedRepos[] = [
+            'order' => count($orderedRepos) + 1,
+            'key' => $meta['key'],
+            'role' => $meta['role'],
+            'github' => $meta['github'],
+            'dev_commit_sha' => manifest_resolve_dev_sha($meta['dir'], $workspaceRoot),
+            'tst_base_url' => $meta['tst_base_url'],
+            'tst_health_url' => $meta['tst_health_url'],
+            'db_target' => $meta['db_target'],
+            'story_keys' => $storyKeysByRepo[$key] ?? [],
+        ];
+    }
+
+    return [
+        'ok' => true,
+        'errors' => [],
+        'manifest' => [
+            'sprint_id' => $sprintId,
+            'manila_prepared_at' => date('c'),
+            'verified_story_count' => count($stories),
+            'verified_stories' => $stories,
+            'ordered_repositories' => $orderedRepos,
+            'blast_radius' => $blast,
+            'tst_safety_contract' => $safety,
+        ],
+    ];
+}
+
+/**
+ * @param array<string, mixed> $manifest
+ */
+function manifest_render_markdown(array $manifest): string
+{
+    $md = "# Sprint {$manifest['sprint_id']} Migration Manifest (`dev -> tst`)\n\n";
+    $md .= "- **Prepared At (Asia/Manila):** `{$manifest['manila_prepared_at']}`\n";
+    $md .= "- **Verified Stories (`In Review` / `UAT Test`):** {$manifest['verified_story_count']}\n\n";
+
+    $md .= "## Ordered Repositories\n\n";
+    $md .= "| # | Repo | Role | `dev` SHA | `tst` Health URL | DB Target | Stories |\n";
+    $md .= "|---|---|---|---|---|---|---|\n";
+    foreach ($manifest['ordered_repositories'] as $r) {
+        $sha = $r['dev_commit_sha'] ? substr((string) $r['dev_commit_sha'], 0, 7) : 'N/A';
+        $db = $r['db_target'] ?? '-';
+        $stories = $r['story_keys'] !== [] ? implode(', ', $r['story_keys']) : '-';
+        $md .= "| {$r['order']} | `{$r['github']}` | `{$r['role']}` | `{$sha}` | {$r['tst_health_url']} | `{$db}` | {$stories} |\n";
+    }
+
+    $blast = $manifest['blast_radius'];
+    $md .= "\n## 3-Tier Blast Radius\n\n";
+    $md .= "- **Direct:** " . ($blast['direct'] !== [] ? implode(', ', $blast['direct']) : 'None') . "\n";
+    $md .= "- **Adjacent:** " . ($blast['adjacent'] !== [] ? implode(', ', $blast['adjacent']) : 'None') . "\n";
+    $md .= "- **Critical Path:**\n";
+    foreach ($blast['critical_path'] as $cp) {
+        $md .= "  - {$cp}\n";
+    }
+
+    $safety = $manifest['tst_safety_contract'];
+    $md .= "\n## `tst` Environment Safety Contract\n\n";
+    $md .= "- **Isolated DB Targets:** `" . implode('`, `', $safety['isolated_db_targets']) . "`\n";
+    $md .= "- **Canonical Campuses:** " . implode(', ', $safety['canonical_campuses']) . "\n";
+    $md .= "- **QA Account Prefix:** `{$safety['qa_account_prefix']}` (" . implode(', ', $safety['qa_roles']) . ")\n";
+    $md .= "- **Messaging Whitelists (SCRUM-516):** Macrokiosk SMS = true, SMTP QA = true\n";
+    $md .= "- **Google Sandbox Targets:** Classroom/Forms/Meet = `qa_sandbox`\n";
+
+    return $md;
+}
+
+/**
  * @return array{ok: bool, message: string}
  */
 function manifest_run_self_test(): array
@@ -244,7 +430,27 @@ function manifest_run_self_test(): array
     gate_assert(in_array('student', $blast['adjacent'], true), 'blast radius classifies adjacent shared consumers');
     gate_assert(count($blast['critical_path']) >= 3, 'blast radius includes critical path');
 
-    return ['ok' => true, 'message' => 'PASS: build_sprint_manifest.php P1 self-test passed.'];
+    $filtered = manifest_filter_verified_stories([
+        ['key' => 'SCRUM-801', 'fields' => ['summary' => 'employee DB', 'status' => ['name' => 'In Review'], 'description' => '', 'labels' => []]],
+        ['key' => 'SCRUM-802', 'fields' => ['summary' => 'student UI', 'status' => ['name' => 'In Progress'], 'description' => '', 'labels' => []]],
+        ['key' => 'SCRUM-803', 'fields' => ['summary' => 'careers page', 'status' => ['name' => 'UAT Test'], 'description' => '', 'labels' => []]],
+    ]);
+    gate_assert(count($filtered) === 2 && $filtered[0]['key'] === 'SCRUM-801' && $filtered[1]['key'] === 'SCRUM-803', 'filters strictly In Review and UAT Test stories');
+
+    $builtNoRfid = manifest_build('99', $filtered, sys_get_temp_dir());
+    gate_assert($builtNoRfid['ok'], 'manifest_build succeeds with valid safety contract');
+    $repoKeysNoRfid = array_column($builtNoRfid['manifest']['ordered_repositories'], 'key');
+    gate_assert($repoKeysNoRfid === ['employee', 'library', 'student', 'parent', 'admission', 'public', 'careers'], 'omits conditional rfid when not targeted');
+
+    $withRfid = array_merge($filtered, [['key' => 'SCRUM-804', 'summary' => 'rfid gate', 'status' => 'In Review', 'repos' => ['rfid']]]);
+    $builtWithRfid = manifest_build('99', $withRfid, sys_get_temp_dir());
+    $repoKeysWithRfid = array_column($builtWithRfid['manifest']['ordered_repositories'], 'key');
+    gate_assert(end($repoKeysWithRfid) === 'rfid', 'includes conditional rfid last when targeted');
+
+    $md = manifest_render_markdown($builtWithRfid['manifest']);
+    gate_assert(str_contains($md, 'Sprint 99 Migration Manifest') && str_contains($md, 'actscolleges_test'), 'renders markdown manifest');
+
+    return ['ok' => true, 'message' => 'PASS: build_sprint_manifest.php self-test passed (contract + ordering + blast-radius + safety + markdown).'];
 }
 
 if (PHP_SAPI === 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
@@ -255,6 +461,42 @@ if (PHP_SAPI === 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
         exit(0);
     }
 
-    fwrite(STDERR, "Usage: php scripts/build_sprint_manifest.php --sprint=<id> [--workspace-root=<dir>] [--offline=<path>] | --self-test\n");
-    exit(1);
+    $sprintId = is_string($parsed['options']['sprint'] ?? null) ? trim($parsed['options']['sprint']) : '';
+    if ($sprintId === '') {
+        fwrite(STDERR, "Usage: php scripts/build_sprint_manifest.php --sprint=<id> [--workspace-root=<dir>] [--offline=<path>] | --self-test\n");
+        exit(1);
+    }
+
+    $workspaceRoot = is_string($parsed['options']['workspace-root'] ?? null)
+        ? $parsed['options']['workspace-root']
+        : dirname(__DIR__, 2);
+    $offlinePath = is_string($parsed['options']['offline'] ?? null) ? $parsed['options']['offline'] : null;
+
+    $fetched = manifest_fetch_verified_stories($sprintId, $offlinePath);
+    if (!$fetched['ok']) {
+        fwrite(STDERR, "MANIFEST FAIL: {$fetched['error']}\n");
+        exit(1);
+    }
+
+    $built = manifest_build($sprintId, $fetched['stories'], $workspaceRoot);
+    if (!$built['ok']) {
+        foreach ($built['errors'] as $err) {
+            fwrite(STDERR, "SAFETY CONTRACT FAIL: {$err}\n");
+        }
+        exit(1);
+    }
+
+    $outDir = dirname(__DIR__) . '/docs/releases';
+    if (!is_dir($outDir) && !mkdir($outDir, 0755, true) && !is_dir($outDir)) {
+        fwrite(STDERR, "MANIFEST FAIL: Could not create {$outDir}\n");
+        exit(1);
+    }
+
+    $jsonPath = "{$outDir}/sprint-{$sprintId}-manifest.json";
+    $mdPath = "{$outDir}/sprint-{$sprintId}-manifest.md";
+    file_put_contents($jsonPath, json_encode($built['manifest'], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+    file_put_contents($mdPath, manifest_render_markdown($built['manifest']));
+
+    fwrite(STDOUT, "MANIFEST PASS: Generated {$jsonPath} and {$mdPath} from {$fetched['source']} ({$built['manifest']['verified_story_count']} verified stories).\n");
+    exit(0);
 }
