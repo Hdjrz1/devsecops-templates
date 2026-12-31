@@ -1570,6 +1570,7 @@ function gate_is_placeholder_secret(string $value): bool
  */
 function gate_scan_text_for_leaks(string $content, string $label = '<memory>'): array
 {
+    $content = preg_replace('/^\xEF\xBB\xBF/', '', $content) ?? $content;
     $safeDomains = ['example.com', 'example.org', 'example.net', 'example.test', 'test.local', 'acts.test', 'localhost.localdomain'];
     $dummyMobiles = ['09000000000', '639000000000', '09123456789', '639123456789'];
     $violations = [];
