@@ -1,6 +1,6 @@
 # ACTS System — Repository Constraints (Synced Standard)
 
-These non-negotiable guardrails apply to every ACTS Colleges repository (`Hdjrz1/*`). Do not weaken them to make a change pass.
+These non-negotiable guardrails apply to every ACTS Colleges repository (`Hdjrz1/*`). Canonical playbook: `Hdjrz1/devsecops-templates/docs/STANDARDIZATION.md`. Do not weaken them to make a change pass.
 
 1. **Canonical Campuses Only:** `Main`, `Annex A`, `Annex B`. Never invent aliases or alternate campus names.
 2. **Institutional Timezone:** All server timestamps, DB session offsets (`SET time_zone = '+08:00'`), audit logs, and user-facing dates must use `Asia/Manila` (`UTC+08:00`).
