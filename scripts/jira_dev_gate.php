@@ -175,7 +175,6 @@ function gate_http_request(string $method, string $url, array $cfg, ?array $payl
     $errno = curl_errno($ch);
     $err = $errno !== 0 ? curl_error($ch) : '';
     $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
 
     if ($errno !== 0 || $raw === false) {
         return ['ok' => false, 'status' => $status, 'body' => null, 'raw' => '', 'error' => gate_redact($err, $secrets)];
@@ -230,7 +229,6 @@ function gate_upload_attachment(string $issueKey, string $filePath, string $uplo
     $errno = curl_errno($ch);
     $err = $errno !== 0 ? curl_error($ch) : '';
     $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
 
     if ($errno !== 0 || $raw === false) {
         return ['ok' => false, 'status' => $status, 'body' => null, 'error' => gate_redact($err, $secrets)];
