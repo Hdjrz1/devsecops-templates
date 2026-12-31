@@ -158,10 +158,102 @@ function preflight_verify_repo(array $repo, string $probeToken, callable $http, 
     return ['ok' => true, 'code' => 'PASS', 'message' => "{$key} health, SHA, DB/whitelist verified."];
 }
 
+/**
+ * @param list<string> $setCookies
+ * @return array{ok: bool, message: string}
+ */
+function preflight_verify_session_cookie(array $setCookies): array
+{
+    foreach ($setCookies as $cookie) {
+        if (preg_match('/\bACTS_[A-Z0-9_]*SESSID=/i', $cookie) !== 1) {
+            continue;
+        }
+        $hasHttpOnly = preg_match('/;\s*HttpOnly\b/i', $cookie) === 1;
+        $hasSecure = preg_match('/;\s*Secure\b/i', $cookie) === 1;
+        $hasSameSiteLax = preg_match('/;\s*SameSite=Lax\b/i', $cookie) === 1;
+        if (!$hasHttpOnly || !$hasSecure || !$hasSameSiteLax) {
+            return ['ok' => false, 'message' => 'ACTS_*_SESSID missing HttpOnly, Secure, or SameSite=Lax flag.'];
+        }
+        return ['ok' => true, 'message' => 'ACTS_*_SESSID flags verified (HttpOnly, Secure, SameSite=Lax).'];
+    }
+    return ['ok' => false, 'message' => 'No ACTS_*_SESSID cookie returned by QA login.'];
+}
+
+/**
+ * @param array<string, mixed> $repo
+ * @param callable(string, string, array<int, string>, ?string): array{status: int, headers: array<string, string>, set_cookies: list<string>, body: string} $http
+ * @return array{ok: bool, code: string, message: string}
+ */
+function preflight_verify_qa_auth(array $repo, string $qaUser, string $qaPassword, callable $http): array
+{
+    $key = (string) ($repo['key'] ?? '');
+    if (in_array($key, ['public', 'careers', 'rfid'], true)) {
+        return ['ok' => true, 'code' => 'PASS', 'message' => "{$key} does not require portal QA login."];
+    }
+
+    $baseUrl = rtrim((string) ($repo['tst_base_url'] ?? ''), '/');
+    $payload = json_encode(['username' => $qaUser, 'password' => $qaPassword]);
+    $resp = $http('POST', $baseUrl . '/api/login.php', ['Content-Type: application/json'], $payload ?: '{}');
+    if ($resp['status'] !== 200) {
+        return ['ok' => false, 'code' => 'PREFLIGHT_AUTH_FAIL', 'message' => "{$key} QA login returned HTTP {$resp['status']}."];
+    }
+
+    $cookieCheck = preflight_verify_session_cookie($resp['set_cookies']);
+    if (!$cookieCheck['ok']) {
+        return ['ok' => false, 'code' => 'PREFLIGHT_AUTH_FAIL', 'message' => "{$key}: {$cookieCheck['message']}"];
+    }
+
+    return ['ok' => true, 'code' => 'PASS', 'message' => "{$key} QA auth + cookie flags verified."];
+}
+
+/**
+ * @param array<string, mixed> $manifest
+ * @param callable(string, string, array<int, string>, ?string): array{status: int, headers: array<string, string>, set_cookies: list<string>, body: string} $http
+ * @param ?callable(): int $nodeTestRunner
+ * @return array{ok: bool, code: string, message: string, passed: list<string>}
+ */
+function preflight_run_manifest(
+    array $manifest,
+    string $probeToken,
+    string $qaUser,
+    string $qaPassword,
+    callable $http,
+    ?callable $nodeTestRunner = null
+): array {
+    $repos = is_array($manifest['ordered_repositories'] ?? null) ? $manifest['ordered_repositories'] : [];
+    if ($repos === []) {
+        return ['ok' => false, 'code' => 'PREFLIGHT_HEALTH_HTTP', 'message' => 'Manifest has no ordered_repositories.', 'passed' => []];
+    }
+
+    $passed = [];
+    foreach ($repos as $repo) {
+        if (!is_array($repo)) {
+            continue;
+        }
+        $probe = preflight_verify_repo($repo, $probeToken, $http, $nodeTestRunner);
+        if (!$probe['ok']) {
+            return ['ok' => false, 'code' => $probe['code'], 'message' => $probe['message'], 'passed' => $passed];
+        }
+        if ($qaUser !== '' && $qaPassword !== '') {
+            $auth = preflight_verify_qa_auth($repo, $qaUser, $qaPassword, $http);
+            if (!$auth['ok']) {
+                return ['ok' => false, 'code' => $auth['code'], 'message' => $auth['message'], 'passed' => $passed];
+            }
+        }
+        $passed[] = (string) ($repo['key'] ?? 'unknown');
+    }
+
+    return ['ok' => true, 'code' => 'PASS', 'message' => 'All manifest repositories passed Gate 3 pre-flight smoke.', 'passed' => $passed];
+}
+
 function preflight_self_test(): int
 {
     $secHeaders = ['X-Content-Type-Options' => 'nosniff', 'X-Frame-Options' => 'SAMEORIGIN'];
-    $mockOk = static function (string $m, string $url, array $hdrs, ?string $b) use ($secHeaders): array {
+    $validCookie = 'ACTS_EMP_SESSID=abc123; Path=/; HttpOnly; Secure; SameSite=Lax';
+    $mockOk = static function (string $m, string $url, array $hdrs, ?string $b) use ($secHeaders, $validCookie): array {
+        if ($m === 'POST' && str_ends_with($url, '/api/login.php')) {
+            return ['status' => 200, 'headers' => $secHeaders, 'set_cookies' => [$validCookie], 'body' => '{"ok":true}'];
+        }
         if (str_ends_with($url, '/api/careers/jobs.php')) {
             return ['status' => 200, 'headers' => $secHeaders, 'set_cookies' => [], 'body' => '{"jobs":[]}'];
         }
@@ -182,16 +274,44 @@ function preflight_self_test(): int
         ];
     };
 
-    $rEmp = preflight_verify_repo(['key' => 'employee', 'role' => 'db_owner', 'tst_base_url' => 'https://tst-employee.actscolleges.edu.ph', 'tst_health_url' => 'https://tst-employee.actscolleges.edu.ph/api/health.php', 'dev_commit_sha' => 'sha123'], 'tok', $mockOk);
-    gate_assert($rEmp['ok'], 'employee db_owner probe passes');
+    $manifest = [
+        'ordered_repositories' => [
+            ['key' => 'employee', 'role' => 'db_owner', 'tst_base_url' => 'https://tst-employee.actscolleges.edu.ph', 'tst_health_url' => 'https://tst-employee.actscolleges.edu.ph/api/health.php', 'dev_commit_sha' => 'sha123'],
+            ['key' => 'careers', 'role' => 'non_db_owner', 'tst_base_url' => 'https://tst-careers.actscolleges.edu.ph', 'tst_health_url' => 'https://tst-careers.actscolleges.edu.ph/api/health.php', 'dev_commit_sha' => 'sha123'],
+            ['key' => 'rfid', 'role' => 'conditional_edge', 'tst_base_url' => 'https://tst-rfid.actscolleges.edu.ph', 'tst_health_url' => 'https://tst-rfid.actscolleges.edu.ph/health', 'dev_commit_sha' => 'sha123'],
+        ],
+    ];
+    $okRes = preflight_run_manifest($manifest, 'tok', 'QA-ADMIN', 'pass', $mockOk, fn (): int => 0);
+    gate_assert($okRes['ok'] && $okRes['passed'] === ['employee', 'careers', 'rfid'], 'full manifest smoke passes with QA auth and cookie flags');
 
-    $rCar = preflight_verify_repo(['key' => 'careers', 'role' => 'non_db_owner', 'tst_base_url' => 'https://tst-careers.actscolleges.edu.ph', 'tst_health_url' => 'https://tst-careers.actscolleges.edu.ph/api/health.php', 'dev_commit_sha' => 'sha123'], 'tok', $mockOk);
-    gate_assert($rCar['ok'], 'careers non-dotfile /release-meta.json + /api/careers/jobs.php passes');
+    // Distinct Gate 3 failure categories (fail-fast)
+    $failDb = preflight_verify_repo($manifest['ordered_repositories'][0], 'tok', static fn (): array => [
+        'status' => 200, 'headers' => [], 'set_cookies' => [],
+        'body' => json_encode(['ok' => true, 'git_sha' => 'sha123', 'schema_migrations_head' => '001_init.sql', 'pending_migrations_count' => 2, 'notification_whitelist_active' => true]),
+    ]);
+    gate_assert(!$failDb['ok'] && $failDb['code'] === 'PREFLIGHT_DB_MIGRATION', 'emits PREFLIGHT_DB_MIGRATION on pending migrations');
 
-    $rRfid = preflight_verify_repo(['key' => 'rfid', 'role' => 'conditional_edge', 'tst_base_url' => 'https://tst-rfid.actscolleges.edu.ph', 'tst_health_url' => 'https://tst-rfid.actscolleges.edu.ph/health', 'dev_commit_sha' => 'sha123'], 'tok', $mockOk, fn (): int => 0);
-    gate_assert($rRfid['ok'], 'rfid RELEASE-MANIFEST.json + node --test passes');
+    $failSha = preflight_verify_repo($manifest['ordered_repositories'][0], 'tok', static fn (): array => [
+        'status' => 200, 'headers' => [], 'set_cookies' => [],
+        'body' => json_encode(['ok' => true, 'git_sha' => 'wrong', 'schema_migrations_head' => '001_init.sql', 'pending_migrations_count' => 0, 'notification_whitelist_active' => true]),
+    ]);
+    gate_assert(!$failSha['ok'] && $failSha['code'] === 'PREFLIGHT_SHA_MISMATCH', 'emits PREFLIGHT_SHA_MISMATCH on git_sha mismatch');
 
-    fwrite(STDOUT, "PASS: preflight_tst_smoke.php P2 self-test passed.\n");
+    $failHttp = preflight_verify_repo($manifest['ordered_repositories'][0], 'tok', static fn (): array => ['status' => 502, 'headers' => [], 'set_cookies' => [], 'body' => '']);
+    gate_assert(!$failHttp['ok'] && $failHttp['code'] === 'PREFLIGHT_HEALTH_HTTP', 'emits PREFLIGHT_HEALTH_HTTP on non-200');
+
+    $failWl = preflight_verify_repo($manifest['ordered_repositories'][0], 'tok', static fn (): array => [
+        'status' => 200, 'headers' => [], 'set_cookies' => [],
+        'body' => json_encode(['ok' => true, 'git_sha' => 'sha123', 'schema_migrations_head' => '001_init.sql', 'pending_migrations_count' => 0, 'notification_whitelist_active' => false]),
+    ]);
+    gate_assert(!$failWl['ok'] && $failWl['code'] === 'PREFLIGHT_WHITELIST_UNSAFE', 'emits PREFLIGHT_WHITELIST_UNSAFE when whitelist disabled');
+
+    $failCookie = preflight_verify_qa_auth($manifest['ordered_repositories'][0], 'QA-ADMIN', 'pass', static fn (): array => [
+        'status' => 200, 'headers' => [], 'set_cookies' => ['ACTS_EMP_SESSID=abc; Path=/; HttpOnly'], 'body' => '{"ok":true}',
+    ]);
+    gate_assert(!$failCookie['ok'] && $failCookie['code'] === 'PREFLIGHT_AUTH_FAIL', 'emits PREFLIGHT_AUTH_FAIL when cookie lacks Secure/SameSite=Lax');
+
+    fwrite(STDOUT, "PASS: preflight_tst_smoke.php self-test passed (all 5 Gate-3 categories + careers + rfid + cookie flags).\n");
     return 0;
 }
 
@@ -200,6 +320,35 @@ if (PHP_SAPI === 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
     if (isset($parsed['options']['self-test'])) {
         exit(preflight_self_test());
     }
-    fwrite(STDERR, "Usage: php scripts/preflight_tst_smoke.php --manifest=<path> [--probe-token=<tok>] | --self-test\n");
-    exit(1);
+
+    $manifestPath = is_string($parsed['options']['manifest'] ?? null) ? trim($parsed['options']['manifest']) : '';
+    if ($manifestPath === '' || !is_file($manifestPath)) {
+        fwrite(STDERR, "GATE-3 FAIL [PREFLIGHT_HEALTH_HTTP]: Missing or unreadable --manifest=<path>.\n");
+        exit(1);
+    }
+
+    $manifest = json_decode((string) file_get_contents($manifestPath), true);
+    if (!is_array($manifest)) {
+        fwrite(STDERR, "GATE-3 FAIL [PREFLIGHT_HEALTH_HTTP]: Invalid JSON in {$manifestPath}.\n");
+        exit(1);
+    }
+
+    $probeToken = is_string($parsed['options']['probe-token'] ?? null)
+        ? $parsed['options']['probe-token']
+        : (string) (getenv('REGRESSION_PROBE_TOKEN') ?: '');
+    $qaUser = is_string($parsed['options']['qa-user'] ?? null)
+        ? $parsed['options']['qa-user']
+        : (string) (getenv('QA_USERNAME') ?: '');
+    $qaPassword = is_string($parsed['options']['qa-password'] ?? null)
+        ? $parsed['options']['qa-password']
+        : (string) (getenv('QA_PASSWORD') ?: '');
+
+    $res = preflight_run_manifest($manifest, $probeToken, $qaUser, $qaPassword, 'preflight_http_request');
+    if (!$res['ok']) {
+        fwrite(STDERR, "GATE-3 FAIL [{$res['code']}]: {$res['message']}\n");
+        exit(1);
+    }
+
+    fwrite(STDOUT, 'GATE-3 PASS: ' . $res['message'] . ' (' . implode(', ', $res['passed']) . ")\n");
+    exit(0);
 }
