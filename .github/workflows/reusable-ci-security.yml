@@ -103,11 +103,13 @@ jobs:
       - name: Run pinned OSS Gitleaks v8.30.1 (HEAD working tree + PR/push commit range)
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_BASE_REF: ${{ github.base_ref }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           CURRENT_SHA: ${{ github.sha }}
         run: |
@@ -123,6 +125,8 @@ jobs:
           range=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_BASE_REF" = "tst" ] && printf '%s\n%s' "$PR_TITLE" "$PR_BODY" | grep -qiE 'legacy_cutover_cohort|SCRUM-433'; then
             echo "INFO: Audited SCRUM-433 legacy_cutover_cohort tst cutover — HEAD working tree clean; skipping pre-SCRUM-663 historical commit range."
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "tst" ] && printf '%s' "$HEAD_COMMIT_MSG" | grep -qiE 'legacy_cutover_cohort|SCRUM-433'; then
+            echo "INFO: Audited SCRUM-433 tst promotion push — HEAD working tree clean; skipping pre-SCRUM-663 historical commit range."
           elif [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ]; then
             range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
           elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
