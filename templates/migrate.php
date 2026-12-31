@@ -467,9 +467,17 @@ function migrate_make_pdo_store(PDO $pdo): array
             }
             return $rows;
         },
-        // MySQL DDL implicitly commits, so never wrap arbitrary migration SQL in a PDO transaction.
+        // MySQL DDL implicitly commits; use query() + drain rowsets so PREPARE/EXECUTE SELECT 1 never leaves unbuffered results (HY000/2014).
         'execSql' => static function (string $stmt) use ($pdo): void {
-            $pdo->exec($stmt);
+            $res = $pdo->query($stmt);
+            if ($res instanceof PDOStatement) {
+                do {
+                    if ($res->columnCount() > 0) {
+                        $res->fetchAll();
+                    }
+                } while ($res->nextRowset());
+                $res->closeCursor();
+            }
         },
         'recordApplied' => static function (array $row) use ($pdo): void {
             $stmt = $pdo->prepare(
