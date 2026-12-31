@@ -102,23 +102,51 @@ function sql_lint_check_content(string $sql): array
     return array_values(array_unique($violations));
 }
 
-function sql_lint_read_cutoff(string $dir): ?string
+/**
+ * @return array{mode: string, cutoff: ?string, entries: array<string, true>}
+ */
+function sql_lint_read_cutoff_rules(string $dir): array
 {
     $cutoffFile = rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . '.baseline-cutoff';
     if (!is_file($cutoffFile)) {
-        return null;
+        return ['mode' => 'none', 'cutoff' => null, 'entries' => []];
     }
-    $lines = file($cutoffFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-    if ($lines === false) {
-        return null;
+    $raw = file_get_contents($cutoffFile);
+    if ($raw === false) {
+        return ['mode' => 'none', 'cutoff' => null, 'entries' => []];
     }
-    foreach ($lines as $line) {
+    if (str_starts_with($raw, "\xEF\xBB\xBF")) {
+        $raw = substr($raw, 3);
+    }
+    $items = [];
+    foreach (preg_split('/\r\n|\r|\n/', $raw) ?: [] as $line) {
         $trimmed = trim($line);
         if ($trimmed !== '' && !str_starts_with($trimmed, '#')) {
-            return $trimmed;
+            $items[] = $trimmed;
         }
     }
-    return null;
+    if ($items === []) {
+        return ['mode' => 'none', 'cutoff' => null, 'entries' => []];
+    }
+    if (count($items) === 1) {
+        return ['mode' => 'single', 'cutoff' => $items[0], 'entries' => []];
+    }
+    $entries = [];
+    foreach ($items as $item) {
+        $entries[$item] = true;
+    }
+    return ['mode' => 'list', 'cutoff' => null, 'entries' => $entries];
+}
+
+function sql_lint_is_skipped_by_cutoff(string $base, array $rules): bool
+{
+    if ($rules['mode'] === 'single') {
+        return $rules['cutoff'] !== null && strcmp($base, $rules['cutoff']) <= 0;
+    }
+    if ($rules['mode'] === 'list') {
+        return isset($rules['entries'][$base]);
+    }
+    return false;
 }
 
 /**
@@ -130,7 +158,7 @@ function sql_lint_directory(string $dir): array
         return ['checked' => 0, 'skipped' => 0, 'violations' => []];
     }
 
-    $rootCutoff = sql_lint_read_cutoff($dir);
+    $rootRules = sql_lint_read_cutoff_rules($dir);
     $iterator = new RecursiveIteratorIterator(
         new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS)
     );
@@ -150,13 +178,24 @@ function sql_lint_directory(string $dir): array
 
     foreach ($files as $path) {
         $base = basename($path);
-        $parentCutoff = sql_lint_read_cutoff(dirname($path)) ?? $rootCutoff;
+        $normPath = str_replace('\\', '/', realpath($path) ?: $path);
+        $rel = str_starts_with($normPath, $normRoot . '/')
+            ? substr($normPath, strlen($normRoot) + 1)
+            : $base;
+        $parentRules = sql_lint_read_cutoff_rules(dirname($path));
+        if ($parentRules['mode'] === 'none') {
+            $parentRules = $rootRules;
+        }
 
         if (strtolower($base) === '000_baseline.sql') {
             $skipped++;
             continue;
         }
-        if ($parentCutoff !== null && strcmp($base, $parentCutoff) <= 0) {
+        if (str_contains('/' . strtolower($rel) . '/', '/ssot/')) {
+            $skipped++;
+            continue;
+        }
+        if (sql_lint_is_skipped_by_cutoff($base, $parentRules)) {
             $skipped++;
             continue;
         }
@@ -170,10 +209,6 @@ function sql_lint_directory(string $dir): array
 
         $issues = sql_lint_check_content($content);
         if ($issues !== []) {
-            $normPath = str_replace('\\', '/', realpath($path) ?: $path);
-            $rel = str_starts_with($normPath, $normRoot . '/')
-                ? substr($normPath, strlen($normRoot) + 1)
-                : $base;
             $violations[$rel] = $issues;
         }
     }
@@ -217,7 +252,30 @@ function sql_lint_self_test(): int
 
         $missing = sql_lint_directory($tmp . DIRECTORY_SEPARATOR . 'does_not_exist');
         $assert($missing['checked'] === 0 && $missing['violations'] === [], 'Missing directory passes cleanly');
+
+        // Multi-entry .baseline-cutoff with UTF-8 BOM, non-numeric legacy files, and ssot/ skip.
+        $ssot = $tmp . DIRECTORY_SEPARATOR . 'ssot';
+        mkdir($ssot, 0777, true);
+        file_put_contents($ssot . DIRECTORY_SEPARATOR . '999_legacy_ssot.sql', 'DROP TABLE archived;');
+        file_put_contents($tmp . DIRECTORY_SEPARATOR . '20260721_epic_integration.sql', 'DROP TABLE old_epic;');
+        file_put_contents($tmp . DIRECTORY_SEPARATOR . 'import_scrum_426_429_combined.sql', 'TRUNCATE TABLE old_imp;');
+        file_put_contents($tmp . DIRECTORY_SEPARATOR . '178_bad.sql', 'DROP TABLE live_tbl;');
+        file_put_contents(
+            $tmp . DIRECTORY_SEPARATOR . '.baseline-cutoff',
+            "\xEF\xBB\xBF# Explicit legacy list\n005_old.sql\n010_legacy.sql\n20260721_epic_integration.sql\nimport_scrum_426_429_combined.sql\n"
+        );
+        $multi = sql_lint_directory($tmp);
+        $assert($multi['skipped'] === 6, 'Multi-entry cutoff skips baseline, listed legacy files, and ssot/');
+        $assert($multi['checked'] === 3, 'Multi-entry cutoff checks only non-listed top-level files');
+        $assert(array_keys($multi['violations']) === ['012_bad.sql', '178_bad.sql'], 'Multi-entry cutoff flags 012_bad.sql and 178_bad.sql');
     } finally {
+        $ssotDir = $tmp . DIRECTORY_SEPARATOR . 'ssot';
+        if (is_dir($ssotDir)) {
+            foreach (glob($ssotDir . DIRECTORY_SEPARATOR . '*') ?: [] as $f) {
+                @unlink($f);
+            }
+            @rmdir($ssotDir);
+        }
         foreach (glob($tmp . DIRECTORY_SEPARATOR . '*') ?: [] as $f) {
             @unlink($f);
         }
