@@ -19,8 +19,16 @@ Standardized `tst` regression workflow for ACTS Colleges multi-repo promotions (
 
 ## Callable Phases
 
-1. **Phase 1 — Pre-Flight Gate (US-6)**
-2. **Phase 2 — Direct Story & Negative-Path Verification (US-8)**
-3. **Phase 3 — Adjacent, Critical-Path & 3-Campus RBAC/IDOR Sweep (US-9)**
-4. **Phase 4 — Chrome DevTools & Server Log / ZAP DAST Inspection (US-9)**
-5. **Phase 5 — Defect Triage, Rework Bounce & ADF Go/No-Go Report (US-10)**
+Execute phases in order (`mode=full`) or invoke a single phase by name. See `references/phase-playbooks.md` for detailed assertions.
+
+1. **Phase 1 — Pre-Flight Gate (US-6):** Run `php scripts/preflight_tst_smoke.php --manifest=<manifest_path>` against `repositories[]`. Halt immediately on `PREFLIGHT_DB_MIGRATION`, `PREFLIGHT_SHA_MISMATCH`, `PREFLIGHT_HEALTH_HTTP`, `PREFLIGHT_WHITELIST_UNSAFE`, or `PREFLIGHT_AUTH_FAIL`.
+2. **Phase 2 — Direct Story & Negative-Path Verification (US-8):** For each ticket in `stories[]`, execute happy-path, boundary, negative/tamper (`403`/`422`), CSRF, and persisted DB/`transaction_id` audit checks against `tst` using `qa_account_roles[]`.
+3. **Phase 3 — Adjacent, Critical-Path & 3-Campus RBAC/IDOR Sweep (US-9):** Verify mapped `adjacent` and `critical_path` consumers from `manifest_path` plus strict campus isolation (`Main`, `Annex A`, `Annex B`) and cross-campus/role IDOR denial.
+4. **Phase 4 — Chrome DevTools & Server Log / ZAP DAST Inspection (US-9):** Inspect `tst` browser console errors, failed network requests, `ACTS_*_SESSID` flags (`HttpOnly`, `Secure`, `SameSite=Lax`), server error logs, and OWASP ZAP baseline findings.
+5. **Phase 5 — Defect Triage, Rework Bounce & ADF Go/No-Go Report (US-10):** On any failure, bounce the offending `SCRUM-###` ticket `In Review -> In Progress` with sanitized defect proof; when all checks pass, publish the sanitized Go/No-Go ADF report.
+
+## Targeted Single-Phase Hotfix Re-Execution (`mode=retest`)
+
+When a hotfix SHA is promoted to `tst` for specific `hotfix_keys[]`:
+1. Re-run **Phase 1 (Pre-Flight Gate)** to confirm the new hotfix `git_sha` is live and `tst` safety contracts hold.
+2. Re-run **only** the failed `SCRUM-###` story checks (Phase 2) and their mapped `adjacent` / `critical_path` blast radius (Phase 3–4), then update Phase 5 Go/No-Go status.
