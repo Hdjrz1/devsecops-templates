@@ -58,12 +58,21 @@ function skill_validate_content(string $raw): array
  */
 function skill_validate_repo(string $repoRoot): array
 {
-    $skillsDir = rtrim($repoRoot, '/\\') . DIRECTORY_SEPARATOR . '.agents' . DIRECTORY_SEPARATOR . 'skills';
-    if (!is_dir($skillsDir)) {
+    $root = rtrim($repoRoot, '/\\');
+    $dirs = [
+        $root . DIRECTORY_SEPARATOR . '.agents' . DIRECTORY_SEPARATOR . 'skills',
+        $root . DIRECTORY_SEPARATOR . 'templates' . DIRECTORY_SEPARATOR . 'agents' . DIRECTORY_SEPARATOR . 'skills',
+    ];
+    $files = [];
+    foreach ($dirs as $skillsDir) {
+        if (is_dir($skillsDir)) {
+            $found = glob($skillsDir . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . 'SKILL.md') ?: [];
+            $files = array_merge($files, $found);
+        }
+    }
+    if ($files === []) {
         return ['checked' => 0, 'errors' => []];
     }
-
-    $files = glob($skillsDir . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . 'SKILL.md') ?: [];
     sort($files, SORT_STRING);
 
     $errors = [];
@@ -114,7 +123,18 @@ function skill_validate_self_test(): int
 
         $res = skill_validate_repo($tmp);
         $assert($res['checked'] === 2 && count($res['errors']) === 1, 'Detects invalid SKILL.md while passing valid one');
+
+        $tplDir = $tmp . DIRECTORY_SEPARATOR . 'templates' . DIRECTORY_SEPARATOR . 'agents' . DIRECTORY_SEPARATOR . 'skills' . DIRECTORY_SEPARATOR . 'template-skill';
+        mkdir($tplDir, 0777, true);
+        file_put_contents($tplDir . DIRECTORY_SEPARATOR . 'SKILL.md', "---\nname: template-skill\ndescription: Valid template skill.\n---\n");
+        $resTpl = skill_validate_repo($tmp);
+        $assert($resTpl['checked'] === 3 && count($resTpl['errors']) === 1, 'Validates templates/agents/skills/*/SKILL.md alongside .agents/skills');
     } finally {
+        @unlink($tmp . '/templates/agents/skills/template-skill/SKILL.md');
+        @rmdir($tmp . '/templates/agents/skills/template-skill');
+        @rmdir($tmp . '/templates/agents/skills');
+        @rmdir($tmp . '/templates/agents');
+        @rmdir($tmp . '/templates');
         @unlink($tmp . '/.agents/skills/good-skill/SKILL.md');
         @unlink($tmp . '/.agents/skills/bad-skill/SKILL.md');
         @rmdir($tmp . '/.agents/skills/good-skill');

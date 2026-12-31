@@ -12,28 +12,73 @@ declare(strict_types=1);
 date_default_timezone_set('Asia/Manila');
 
 /**
- * @return array<string, array{src: string, lf: bool}>
+ * @return array<string, array{src: string, lf: bool, exec: bool}>
  */
 function standards_manifest(string $templatesRoot): array
 {
-    return [
-        '.githooks/commit-msg' => [
-            'src' => $templatesRoot . '/templates/githooks/commit-msg',
+    $root = rtrim($templatesRoot, "\\/");
+    $manifest = [
+        'AGENTS.md' => [
+            'src' => $root . '/templates/AGENTS.md',
             'lf' => true,
-        ],
-        '.github/PULL_REQUEST_TEMPLATE.md' => [
-            'src' => $templatesRoot . '/templates/PULL_REQUEST_TEMPLATE.md',
-            'lf' => true,
+            'exec' => false,
         ],
         'CONSTRAINTS.md' => [
-            'src' => $templatesRoot . '/templates/CONSTRAINTS.md',
+            'src' => $root . '/templates/CONSTRAINTS.md',
             'lf' => true,
+            'exec' => false,
+        ],
+        '.github/PULL_REQUEST_TEMPLATE.md' => [
+            'src' => $root . '/templates/PULL_REQUEST_TEMPLATE.md',
+            'lf' => true,
+            'exec' => false,
         ],
         'scripts/jira_dev_gate.php' => [
-            'src' => $templatesRoot . '/templates/scripts/jira_dev_gate.php',
+            'src' => $root . '/templates/scripts/jira_dev_gate.php',
             'lf' => true,
+            'exec' => false,
         ],
     ];
+
+    $hooksDir = $root . '/templates/githooks';
+    if (is_dir($hooksDir)) {
+        $hooks = glob($hooksDir . '/*') ?: [];
+        sort($hooks, SORT_STRING);
+        foreach ($hooks as $hookPath) {
+            if (is_file($hookPath)) {
+                $manifest['.githooks/' . basename($hookPath)] = [
+                    'src' => $hookPath,
+                    'lf' => true,
+                    'exec' => true,
+                ];
+            }
+        }
+    }
+
+    $agentsDir = $root . '/templates/agents';
+    if (is_dir($agentsDir)) {
+        $agentFiles = [];
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($agentsDir, FilesystemIterator::SKIP_DOTS)
+        );
+        /** @var SplFileInfo $info */
+        foreach ($it as $info) {
+            if ($info->isFile()) {
+                $rel = str_replace('\\', '/', substr($info->getPathname(), strlen($agentsDir) + 1));
+                $agentFiles['.agents/' . $rel] = $info->getPathname();
+            }
+        }
+        ksort($agentFiles, SORT_STRING);
+        foreach ($agentFiles as $dest => $src) {
+            $manifest[$dest] = [
+                'src' => $src,
+                'lf' => true,
+                'exec' => false,
+            ];
+        }
+    }
+
+    return $manifest;
 }
 
 /**
@@ -92,7 +137,7 @@ function sync_standards(string $templatesRoot, string $targetRepo, bool $checkOn
             $errors[] = "Failed to write {$destPath}";
             continue;
         }
-        if ($relDest === '.githooks/commit-msg') {
+        if ($spec['exec']) {
             @chmod($destPath, 0755);
         }
     }
@@ -130,15 +175,31 @@ function run_self_test(string $templatesRoot): int
     file_put_contents($tmp . '/.agents/rules/agent.md', "# portal-local rule\n");
 
     try {
+        $manifest = standards_manifest($templatesRoot);
+        $expectedCount = count($manifest);
+
         $first = sync_standards($templatesRoot, $tmp, false);
-        if (count($first['errors']) > 0 || count($first['changed']) !== 4) {
-            fwrite(STDERR, "FAIL: expected 4 synced files on first run.\n");
+        if (count($first['errors']) > 0 || count($first['changed']) !== $expectedCount) {
+            fwrite(STDERR, "FAIL: expected {$expectedCount} synced files on first run, got " . count($first['changed']) . ".\n");
             return 1;
         }
 
-        $hookBytes = (string) file_get_contents($tmp . '/.githooks/commit-msg');
-        if (str_contains($hookBytes, "\r")) {
-            fwrite(STDERR, "FAIL: .githooks/commit-msg contains CR bytes.\n");
+        foreach (['.githooks/commit-msg', '.githooks/pre-commit'] as $hookRel) {
+            $hookBytes = (string) file_get_contents($tmp . '/' . $hookRel);
+            if (str_contains($hookBytes, "\r")) {
+                fwrite(STDERR, "FAIL: {$hookRel} contains CR bytes.\n");
+                return 1;
+            }
+        }
+
+        $stubLines = file($tmp . '/scripts/jira_dev_gate.php') ?: [];
+        if (count($stubLines) > 25) {
+            fwrite(STDERR, 'FAIL: synced scripts/jira_dev_gate.php stub exceeds 25 lines (' . count($stubLines) . ").\n");
+            return 1;
+        }
+
+        if (!is_file($tmp . '/.agents/rules/acts-delivery-gates.md') || !is_file($tmp . '/.agents/skills/antigravity-jira-story-dev/SKILL.md')) {
+            fwrite(STDERR, "FAIL: central .agents/ templates were not synced.\n");
             return 1;
         }
 
@@ -148,12 +209,12 @@ function run_self_test(string $templatesRoot): int
         }
 
         $second = sync_standards($templatesRoot, $tmp, true);
-        if (count($second['errors']) > 0 || count($second['changed']) !== 0 || count($second['unchanged']) !== 4) {
+        if (count($second['errors']) > 0 || count($second['changed']) !== 0 || count($second['unchanged']) !== $expectedCount) {
             fwrite(STDERR, "FAIL: second --check run was not idempotent.\n");
             return 1;
         }
 
-        fwrite(STDOUT, "PASS: sync_repo_standards.php self-test passed (idempotent, LF-safe, preserves portal rules).\n");
+        fwrite(STDOUT, "PASS: sync_repo_standards.php self-test passed ({$expectedCount} files, idempotent, LF-safe, thin stub, preserves portal rules).\n");
         return 0;
     } finally {
         remove_tree($tmp);
