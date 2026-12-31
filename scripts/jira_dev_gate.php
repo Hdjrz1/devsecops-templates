@@ -12,6 +12,7 @@ declare(strict_types=1);
  *   php scripts/jira_dev_gate.php plan <SCRUM-###> --file=<path> [--archetype=A|B] [--repo=<path>] [--dry-run]
  *   php scripts/jira_dev_gate.php phase <SCRUM-###> --phase=P<1|2|3> [--decisions=...] [--verify-cmd=...] [--verify-out=...] [--deviations=...] [--repo=<path>] [--dry-run]
  *   php scripts/jira_dev_gate.php verify-phases <SCRUM-###> [--repo=<path>]
+ *   php scripts/jira_dev_gate.php sanitize <path> [<path2> ...]
  *   php scripts/jira_dev_gate.php --self-test
  */
 
@@ -1531,6 +1532,221 @@ function gate_cmd_verify_phases(array $parsed): int
     return 0;
 }
 
+// --- Phase 4: Pre-Upload Secret & PII Sanitizer Gate (SCRUM-762) ---
+
+function gate_is_text_scannable_file(string $path): bool
+{
+    $ext = strtolower((string) pathinfo($path, PATHINFO_EXTENSION));
+    $binaryExts = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'ico', 'pdf', 'zip', 'gz', 'tar', 'woff', 'woff2', 'ttf', 'eot'];
+    if ($ext !== '' && in_array($ext, $binaryExts, true)) {
+        return false;
+    }
+    $fh = @fopen($path, 'rb');
+    if ($fh === false) {
+        return false;
+    }
+    $sample = (string) fread($fh, 4096);
+    fclose($fh);
+    return !str_contains($sample, "\0");
+}
+
+function gate_is_placeholder_secret(string $value): bool
+{
+    $v = strtolower(trim($value, " \t\r\n\"'`,;"));
+    if ($v === '' || in_array($v, ['[redacted]', 'redacted', '***', '...', 'null', 'none', 'n/a', '-', 'changeme', 'placeholder'], true)) {
+        return true;
+    }
+    if (preg_match('/^<[^>]+>$/', $v) === 1 || preg_match('/^\$\{[^}]+\}$/', $v) === 1 || str_starts_with($v, 'your_')) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Scans text for unredacted secrets and non-QA-* student/employee PII.
+ * Never stores or returns matched secret/PII values — only file, line, and rule ID.
+ *
+ * @return list<array{file: string, line: int, rule: string}>
+ */
+function gate_scan_text_for_leaks(string $content, string $label = '<memory>'): array
+{
+    $safeDomains = ['example.com', 'example.org', 'example.net', 'example.test', 'test.local', 'acts.test', 'localhost.localdomain'];
+    $dummyMobiles = ['09000000000', '639000000000', '09123456789', '639123456789'];
+    $violations = [];
+    $seen = [];
+
+    $record = static function (int $lineNo, string $rule) use (&$violations, &$seen, $label): void {
+        $k = "{$label}:{$lineNo}:{$rule}";
+        if (!isset($seen[$k])) {
+            $seen[$k] = true;
+            $violations[] = ['file' => $label, 'line' => $lineNo, 'rule' => $rule];
+        }
+    };
+
+    $lines = preg_split('/\r?\n/', $content) ?: [];
+    foreach ($lines as $idx => $line) {
+        $lineNo = $idx + 1;
+
+        // 1. Secret env/config assignments
+        if (preg_match_all('/(?:^|[\s,{\'"`])(DB_PASS|DB_PASSWORD|JIRA_API_TOKEN|LIBRARY_SSO_SECRET|SSH_PRIVATE_KEY|[A-Z][A-Z0-9_]{1,40}_(?:SECRET|TOKEN|PASSWORD|API_KEY))\s*[:=]\s*["\']?([^"\'\s,;}\r\n]+)/', $line, $envMatches, PREG_SET_ORDER)) {
+            foreach ($envMatches as $m) {
+                if (!gate_is_placeholder_secret((string) $m[2])) {
+                    $record($lineNo, 'ENV_SECRET_KEY');
+                }
+            }
+        }
+
+        // 2. Authorization Bearer/Basic headers
+        if (preg_match('/Authorization\s*:\s*(Bearer|Basic)\s+(?!\[REDACTED\])[^\s"\']{6,}/i', $line) === 1) {
+            $record($lineNo, 'AUTH_HEADER');
+        }
+
+        // 3. Literal API tokens
+        if (preg_match('/\b(ATATT[A-Za-z0-9_\-=]{10,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/', $line) === 1) {
+            $record($lineNo, 'API_TOKEN_LITERAL');
+        }
+
+        // 4. Private key headers
+        if (preg_match('/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/', $line) === 1) {
+            $record($lineNo, 'PRIVATE_KEY_BLOCK');
+        }
+
+        // 5. Session cookies
+        if (preg_match('/\b(ACTS_[A-Z0-9_]*SESSID|PHPSESSID)\s*[=:]\s*["\']?(?!\[REDACTED\])[A-Za-z0-9._-]{8,}/i', $line) === 1) {
+            $record($lineNo, 'SESSION_COOKIE');
+        }
+
+        // 6. Non-QA-* / non-synthetic email addresses
+        if (preg_match_all('/\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/', $line, $emailMatches, PREG_SET_ORDER)) {
+            foreach ($emailMatches as $em) {
+                $local = strtolower((string) $em[1]);
+                $domain = strtolower((string) $em[2]);
+                $isQa = str_starts_with($local, 'qa-') || str_starts_with($local, 'qa_') || str_starts_with($local, 'qa.');
+                if (!$isQa && !in_array($domain, $safeDomains, true)) {
+                    $record($lineNo, 'PII_EMAIL');
+                }
+            }
+        }
+
+        // 7. Philippine mobile numbers (skip synthetic dummies)
+        if (preg_match_all('/(?<![0-9])(?:\+?63|0)9\d{2}[-\s]?\d{3}[-\s]?\d{4}(?![0-9])/', $line, $mobMatches)) {
+            foreach ($mobMatches[0] as $mob) {
+                $digits = preg_replace('/\D+/', '', (string) $mob) ?? '';
+                if (!in_array($digits, $dummyMobiles, true)) {
+                    $record($lineNo, 'PII_PH_MOBILE');
+                }
+            }
+        }
+
+        // 8. Structured student/employee PII fields not prefixed QA- or redacted
+        if (preg_match_all('/["\']?(student_id|employee_id|student_no|employee_no|full_name|first_name|last_name|tin|sss|philhealth|pagibig)["\']?\s*[:=]\s*["\']?([^"\',;\r\n}]+)/i', $line, $piiMatches, PREG_SET_ORDER)) {
+            foreach ($piiMatches as $pm) {
+                $val = trim((string) $pm[2]);
+                if ($val === '' || preg_match('/^QA-/i', $val) === 1 || gate_is_placeholder_secret($val)) {
+                    continue;
+                }
+                $record($lineNo, 'PII_STRUCTURED_FIELD');
+            }
+        }
+    }
+
+    return $violations;
+}
+
+/**
+ * Recursively scans files/directories for unredacted secrets and PII.
+ *
+ * @param list<string> $paths
+ * @return array{ok: bool, scanned_files: int, skipped_binary: int, violations: list<array{file: string, line: int, rule: string}>, errors: list<string>}
+ */
+function gate_sanitize_paths(array $paths): array
+{
+    $scanned = 0;
+    $skippedBinary = 0;
+    $violations = [];
+    $errors = [];
+
+    $scanFile = static function (string $file) use (&$scanned, &$skippedBinary, &$violations, &$errors): void {
+        if (!gate_is_text_scannable_file($file)) {
+            $skippedBinary++;
+            return;
+        }
+        $raw = @file_get_contents($file);
+        if ($raw === false) {
+            $errors[] = "Could not read file: {$file}";
+            return;
+        }
+        $scanned++;
+        $violations = array_merge($violations, gate_scan_text_for_leaks($raw, $file));
+    };
+
+    foreach ($paths as $target) {
+        if (is_file($target)) {
+            $scanFile($target);
+            continue;
+        }
+        if (!is_dir($target)) {
+            $errors[] = "Path not found: {$target}";
+            continue;
+        }
+        $it = new RecursiveIteratorIterator(
+            new RecursiveCallbackFilterIterator(
+                new RecursiveDirectoryIterator($target, FilesystemIterator::SKIP_DOTS),
+                static fn(SplFileInfo $f): bool => !($f->isDir() && $f->getFilename() === '.git')
+            )
+        );
+        /** @var SplFileInfo $info */
+        foreach ($it as $info) {
+            if ($info->isFile()) {
+                $scanFile($info->getPathname());
+            }
+        }
+    }
+
+    return [
+        'ok' => $errors === [] && $violations === [],
+        'scanned_files' => $scanned,
+        'skipped_binary' => $skippedBinary,
+        'violations' => $violations,
+        'errors' => $errors,
+    ];
+}
+
+/**
+ * @param array{positional: list<string>, options: array<string, string|true>} $parsed
+ */
+function gate_cmd_sanitize(array $parsed): int
+{
+    $paths = array_values(array_filter(array_map('trim', $parsed['positional']), static fn(string $p): bool => $p !== ''));
+    if ($paths === []) {
+        fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php sanitize <path> [<path2> ...]\n");
+        return 1;
+    }
+    foreach ($paths as $p) {
+        if (!file_exists($p)) {
+            fwrite(STDERR, "SANITIZE ERROR: Path not found: {$p}\n");
+            return 1;
+        }
+    }
+
+    $res = gate_sanitize_paths($paths);
+    if ($res['errors'] !== []) {
+        foreach ($res['errors'] as $err) {
+            fwrite(STDERR, "SANITIZE ERROR: {$err}\n");
+        }
+        return 1;
+    }
+    if ($res['violations'] !== []) {
+        foreach ($res['violations'] as $v) {
+            fwrite(STDERR, "SANITIZE FAIL: {$v['file']}:{$v['line']} [{$v['rule']}]\n");
+        }
+        return 2;
+    }
+
+    fwrite(STDOUT, "SANITIZE PASS: Scanned {$res['scanned_files']} file(s) ({$res['skipped_binary']} binary skipped) — 0 secret/PII findings.\n");
+    return 0;
+}
+
 // --- Self-Test ---
 
 function gate_assert(bool $cond, string $label): void
@@ -1726,7 +1942,55 @@ MD;
     ], $okSubjects, 'SCRUM-761');
     gate_assert(!$outOfOrder['ok'] && $outOfOrder['code'] === 'ANTI_BATCH_VIOLATION', 'flags ANTI_BATCH_VIOLATION for out-of-order phase comments');
 
-    fwrite(STDOUT, "PASS: jira_dev_gate.php self-test passed (verify-release-pr + audit-sprint + start + plan/phase/anti-batching).\n");
+    // 8. Pre-upload secret & PII sanitizer (SCRUM-762)
+    $dirtySample = implode("\n", [
+        'DB_PASS=superSecretDbPass',
+        'JIRA_API_TOKEN=ATATT3xFakeJiraTokenValue99',
+        'LIBRARY_SSO_SECRET=ssoSecretValue123',
+        'SSH_PRIVATE_KEY=someRawKeyBlob',
+        'Authorization: Bearer liveBearerToken999',
+        'Authorization: Basic dXNlcjpwYXNzMTIz',
+        'Cookie: ACTS_EMP_SESSID=sess9876543210ab',
+        '-----BEGIN OPENSSH PRIVATE KEY-----',
+        'user=juan.delacruz@actscolleges.edu.ph',
+        'mobile=+639171234567',
+        '{"student_id": "2026-00412", "full_name": "Juan Dela Cruz"}',
+    ]);
+    $dirtyFindings = gate_scan_text_for_leaks($dirtySample, 'dirty.log');
+    $rulesFound = array_unique(array_column($dirtyFindings, 'rule'));
+    foreach (['ENV_SECRET_KEY', 'AUTH_HEADER', 'API_TOKEN_LITERAL', 'PRIVATE_KEY_BLOCK', 'SESSION_COOKIE', 'PII_EMAIL', 'PII_PH_MOBILE', 'PII_STRUCTURED_FIELD'] as $expectedRule) {
+        gate_assert(in_array($expectedRule, $rulesFound, true), "sanitizer detects {$expectedRule}");
+    }
+    $serializedFindings = (string) json_encode($dirtyFindings);
+    foreach (['superSecretDbPass', 'ATATT3xFakeJiraTokenValue99', 'ssoSecretValue123', 'liveBearerToken999', 'sess9876543210ab', 'juan.delacruz', '09171234567', '2026-00412', 'Juan Dela Cruz'] as $rawVal) {
+        gate_assert(!str_contains($serializedFindings, $rawVal), "sanitizer output never leaks raw value");
+    }
+
+    $cleanSample = implode("\n", [
+        'DB_PASS=[REDACTED]',
+        'JIRA_API_TOKEN=[REDACTED]',
+        'Authorization: Bearer [REDACTED]',
+        'Cookie: ACTS_EMP_SESSID=[REDACTED]',
+        'tester=qa-student1@example.test',
+        'staff=qa-emp@actscolleges.edu.ph',
+        '{"student_id": "QA-2026-001", "full_name": "QA-Test Student"}',
+    ]);
+    gate_assert(gate_scan_text_for_leaks($cleanSample, 'clean.log') === [], 'sanitizer passes redacted secrets and QA-* synthetic PII');
+
+    $tmpSan = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'acts_sanitize_test_' . bin2hex(random_bytes(4));
+    mkdir($tmpSan, 0755, true);
+    try {
+        file_put_contents($tmpSan . '/clean.log', $cleanSample);
+        file_put_contents($tmpSan . '/shot.png', "\x89PNG\r\n\x1a\n\0\0DB_PASS=notText");
+        $sanRes = gate_sanitize_paths([$tmpSan]);
+        gate_assert($sanRes['ok'] && $sanRes['scanned_files'] === 1 && $sanRes['skipped_binary'] === 1, 'sanitize skips binary .png and passes clean text file');
+    } finally {
+        @unlink($tmpSan . '/clean.log');
+        @unlink($tmpSan . '/shot.png');
+        @rmdir($tmpSan);
+    }
+
+    fwrite(STDOUT, "PASS: jira_dev_gate.php self-test passed (verify-release-pr + audit-sprint + start + plan/phase/anti-batching + sanitize).\n");
     return 0;
 }
 
@@ -1764,7 +2028,10 @@ if (PHP_SAPI === 'cli' && (defined('ACTS_JIRA_GATE_FORWARDED') || realpath($_SER
     if ($cmd === 'verify-phases') {
         exit(gate_cmd_verify_phases($parsed));
     }
+    if ($cmd === 'sanitize') {
+        exit(gate_cmd_sanitize($parsed));
+    }
 
-    fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php <verify-release-pr|audit-sprint|start|plan|phase|verify-phases|--self-test>\n");
+    fwrite(STDERR, "Usage: php scripts/jira_dev_gate.php <verify-release-pr|audit-sprint|start|plan|phase|verify-phases|sanitize|--self-test>\n");
     exit(1);
 }
