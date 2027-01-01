@@ -279,7 +279,8 @@ jobs:
           app_name="$1"
           short_env="$2"
           deploy_path="$3"
-          migrate_cmd="$4"
+          shift 3
+          migrate_cmd="$*"
 
           if [ ! -d "$deploy_path" ]; then
             echo "SKIP: $deploy_path does not exist yet; skipping pre-sync migrate_cmd."
@@ -293,8 +294,8 @@ jobs:
           cd "$deploy_path"
           export ACTS_ENV_FILE="$HOME/secrets/${app_name}/.env.${short_env}"
           export TZ="Asia/Manila"
-          echo "INFO: Running migrate_cmd for ${app_name}/${short_env} (PHP SAPI: $(php -r 'echo PHP_SAPI;' 2>/dev/null || echo unknown))"
-          bash -c "$migrate_cmd"
+          echo "INFO: Running '${migrate_cmd}' for ${app_name}/${short_env} (PHP SAPI: $(php -r 'echo PHP_SAPI;' 2>/dev/null || echo unknown))"
+          bash -c "$migrate_cmd" </dev/null
           echo "INFO: migrate_cmd completed cleanly."
           EOF
 
