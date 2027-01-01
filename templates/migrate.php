@@ -766,7 +766,10 @@ function migrate_self_test(): int
     return 0;
 }
 
-if (PHP_SAPI === 'cli' && realpath($argv[0] ?? '') === __FILE__) {
+$migrateIsCli = in_array(PHP_SAPI, ['cli', 'phpdbg'], true)
+    || (PHP_SAPI === 'cgi-fcgi' && empty($_SERVER['REQUEST_METHOD']));
+$migrateEntry = realpath((string) ($argv[0] ?? $_SERVER['SCRIPT_FILENAME'] ?? ''));
+if ($migrateIsCli && $migrateEntry !== false && $migrateEntry === realpath(__FILE__)) {
     $opts = ['status' => false, 'markBaseline' => false, 'dryRun' => false, 'selfTest' => false];
     $dir = null;
     foreach (array_slice($argv, 1) as $arg) {
