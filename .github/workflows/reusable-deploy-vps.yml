@@ -269,7 +269,7 @@ jobs:
             rsync -rlgoDz -e "ssh -p $REMOTE_PORT -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR" \
               scripts/migrate.php "$REMOTE_USER@$REMOTE_HOST:${DEPLOY_PATH%/}/scripts/migrate.php"
             if [ -d "database/migrations" ]; then
-              rsync -rlgoDz -e "ssh -p $REMOTE_PORT -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR" \
+              rsync -rlgoDz --delete -e "ssh -p $REMOTE_PORT -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR" \
                 database/migrations/ "$REMOTE_USER@$REMOTE_HOST:${DEPLOY_PATH%/}/database/migrations/"
             fi
           fi
