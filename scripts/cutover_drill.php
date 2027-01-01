@@ -133,7 +133,8 @@ function cutover_verify_contract(string $repoRoot): array
 function cutover_run_portal_smoke(array $manifest, callable $http): array
 {
     $repoByKey = [];
-    foreach (($manifest['repos'] ?? []) as $r) {
+    $repoList = $manifest['ordered_repositories'] ?? $manifest['repos'] ?? [];
+    foreach ($repoList as $r) {
         if (is_array($r) && !empty($r['key'])) {
             $repoByKey[(string) $r['key']] = $r;
         }
