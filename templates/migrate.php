@@ -768,11 +768,11 @@ function migrate_self_test(): int
 
 $migrateIsCli = in_array(PHP_SAPI, ['cli', 'phpdbg'], true)
     || (PHP_SAPI === 'cgi-fcgi' && empty($_SERVER['REQUEST_METHOD']));
-$migrateEntry = realpath((string) ($argv[0] ?? $_SERVER['SCRIPT_FILENAME'] ?? ''));
-if ($migrateIsCli && $migrateEntry !== false && $migrateEntry === realpath(__FILE__)) {
+if ($migrateIsCli && count(get_included_files()) === 1) {
+    $cliArgs = isset($argv) && is_array($argv) ? array_slice($argv, 1) : [];
     $opts = ['status' => false, 'markBaseline' => false, 'dryRun' => false, 'selfTest' => false];
     $dir = null;
-    foreach (array_slice($argv, 1) as $arg) {
+    foreach ($cliArgs as $arg) {
         if ($arg === '--status') {
             $opts['status'] = true;
         } elseif ($arg === '--mark-baseline') {

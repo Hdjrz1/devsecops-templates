@@ -294,7 +294,8 @@ jobs:
           export ACTS_ENV_FILE="$HOME/secrets/${app_name}/.env.${short_env}"
           export TZ="Asia/Manila"
           echo "INFO: Running migrate_cmd for ${app_name}/${short_env} (PHP SAPI: $(php -r 'echo PHP_SAPI;' 2>/dev/null || echo unknown))"
-          bash -lc "$migrate_cmd"
+          bash -c "$migrate_cmd"
+          echo "INFO: migrate_cmd completed cleanly."
           EOF
 
       - name: Sync files via rsync --delete
