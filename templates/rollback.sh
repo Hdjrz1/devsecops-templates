@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Hostinger KVM 8 code + optional DB rollback script.
-# Usage: rollback.sh <app_name> <short_env> <deploy_path> <code_backup.tar.gz> [db_backup.sql.gz]
+# Hostinger KVM 8 code + optional DB rollback script (SCRUM-667 / SCRUM-517).
+# Usage: rollback.sh [--dry-run] <app_name> <short_env> <deploy_path> <code_backup.tar.gz> [db_backup.sql.gz]
+
+DRY_RUN=0
+if [ "${1:-}" = "--dry-run" ]; then
+  DRY_RUN=1
+  shift
+fi
 
 if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
-  echo "Usage: $0 <app_name> <short_env> <deploy_path> <code_backup.tar.gz> [db_backup.sql.gz]" >&2
+  echo "Usage: $0 [--dry-run] <app_name> <short_env> <deploy_path> <code_backup.tar.gz> [db_backup.sql.gz]" >&2
   exit 1
 fi
 
@@ -38,7 +44,7 @@ if [ ! -f "$ENV_FILE" ]; then
   echo "ERROR: Missing external secret file: $ENV_FILE" >&2
   exit 1
 fi
-ENV_MODE="$(stat -c '%a' "$ENV_FILE")"
+ENV_MODE="$(stat -c '%a' "$ENV_FILE" 2>/dev/null || stat -f '%Lp' "$ENV_FILE")"
 if [ "$ENV_MODE" != "600" ]; then
   echo "ERROR: Insecure permissions on $ENV_FILE (found $ENV_MODE, required 600)." >&2
   exit 1
@@ -49,17 +55,27 @@ if [ ! -f "$CODE_ARCHIVE" ]; then
   exit 1
 fi
 
+# Verify archive integrity before mutating live deploy path or database
+tar -tzf "$CODE_ARCHIVE" >/dev/null
+if [ -n "$DB_ARCHIVE" ]; then
+  if [ ! -f "$DB_ARCHIVE" ]; then
+    echo "ERROR: DB backup archive not found: $DB_ARCHIVE" >&2
+    exit 1
+  fi
+  gzip -t "$DB_ARCHIVE"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "[$(TZ=Asia/Manila date '+%Y-%m-%d %H:%M:%S +08:00')] DRY-RUN PASS: Verified $ENV_FILE (600), code archive, and optional DB archive."
+  exit 0
+fi
+
 echo "[$(TZ=Asia/Manila date '+%Y-%m-%d %H:%M:%S +08:00')] Restoring code to $DEPLOY_PATH from $CODE_ARCHIVE..."
 mkdir -p "$DEPLOY_PATH"
 tar -xzf "$CODE_ARCHIVE" -C "$DEPLOY_PATH"
 echo "PASS: Code restored."
 
 if [ -n "$DB_ARCHIVE" ]; then
-  if [ ! -f "$DB_ARCHIVE" ]; then
-    echo "ERROR: DB backup archive not found: $DB_ARCHIVE" >&2
-    exit 1
-  fi
-
   read_env() {
     local key="$1"
     local val

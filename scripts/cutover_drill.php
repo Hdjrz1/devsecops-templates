@@ -80,15 +80,18 @@ function cutover_verify_contract(string $repoRoot): array
         && str_contains($toggleSrc, 'Asia/Manila');
     $add('maintenance_toggle_script', $toggleOk, $toggleOk ? 'templates/maintenance_toggle.sh contract verified.' : 'templates/maintenance_toggle.sh missing or incomplete.');
 
-    // 3. Rollback script & deploy workflow zero-CLI-password contract
+    // 3. Rollback script & deploy workflow zero-CLI-password & archive integrity contract
     $rollbackPath = $repoRoot . '/templates/rollback.sh';
     $rollbackSrc = is_file($rollbackPath) ? (string) file_get_contents($rollbackPath) : '';
     $rollbackOk = $rollbackSrc !== ''
         && str_contains($rollbackSrc, '--defaults-extra-file=')
         && str_contains($rollbackSrc, 'chmod 600 "$MYCNF"')
+        && str_contains($rollbackSrc, '--dry-run')
+        && str_contains($rollbackSrc, 'tar -tzf "$CODE_ARCHIVE"')
+        && str_contains($rollbackSrc, 'gzip -t "$DB_ARCHIVE"')
         && !preg_match('/mysql\s+[^|\n]*-p[\$\'"]/', $rollbackSrc)
         && str_contains($rollbackSrc, 'opcache_reset');
-    $add('rollback_script_security', $rollbackOk, $rollbackOk ? 'templates/rollback.sh uses chmod 600 --defaults-extra-file + OPcache reset.' : 'templates/rollback.sh security contract failed.');
+    $add('rollback_script_security', $rollbackOk, $rollbackOk ? 'templates/rollback.sh uses --dry-run, archive integrity checks, chmod 600 --defaults-extra-file & OPcache reset.' : 'templates/rollback.sh security/integrity contract failed.');
 
     $deployPath = $repoRoot . '/.github/workflows/reusable-deploy-vps.yml';
     $deploySrc = is_file($deployPath) ? (string) file_get_contents($deployPath) : '';
